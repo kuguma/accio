@@ -18,6 +18,10 @@ run = ["cargo build --release -p accio", "powershell -NoProfile -Command \"Start
 description = "clippy（警告をエラー扱い）"
 run = "cargo clippy --workspace --all-targets -- -D warnings"
 
+[tasks.probe-typing]
+description = "実機の保存済み索引で文字入力と逐次検索の応答時間を測定（ACCIO_UI_TRACE、Windows）"
+run = "python scripts/typing_probe.py target/release/accio.exe --output target/typing-probe.json"
+
 [tasks.probe-resident]
 description = "常駐時の負荷を測定し、トレイからの終了と IPC 検索を検証"
 depends = ["build"]

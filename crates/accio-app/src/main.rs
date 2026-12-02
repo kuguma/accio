@@ -20,6 +20,7 @@ mod shellmenu;
 mod tray;
 mod winshow;
 mod ui;
+mod ui_trace;
 
 use std::sync::Arc;
 
@@ -252,6 +253,7 @@ fn main() -> eframe::Result<()> {
         builder.target(env_logger::Target::Pipe(Box::new(f)));
     }
     builder.init();
+    background::configure_search_pool();
     // panic は場所とバックトレースをログに残す。背景スレッドの panic でプロセスを落とさない（unwind）
     std::panic::set_hook(Box::new(|info| {
         let bt = std::backtrace::Backtrace::force_capture();
@@ -338,6 +340,7 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_decorations(false).with_always_on_top().with_resizable(false).with_inner_size([760.0, 100.0]);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
+    background::ui();
     eframe::run_native(
         "accio",
         options,

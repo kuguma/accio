@@ -178,7 +178,7 @@ impl RowData {
 
 /// 短い待ちで読み取りロックを試す。索引の書き込み（USN 反映、保存前の圧縮）で待たされるなら諦める。
 fn try_read_vol(v: &accio_index::SharedVolume) -> Option<parking_lot::RwLockReadGuard<'_, accio_index::VolumeIndex>> {
-    v.try_read_for(Duration::from_millis(2))
+    v.try_read()
 }
 
 /// `RRGGBB` / `#RRGGBB` → 色。
@@ -452,6 +452,8 @@ pub struct App {
     /// 検証用スクリプト（ACCIO_UI_SCRIPT）: egui のイベントを注入して UI の振る舞いを確かめる
     ui_script: Vec<String>,
     ui_script_wait: u32,
+    ui_script_until: Option<Instant>,
+    ui_trace: Option<crate::ui_trace::Trace>,
     /// 直前のフレームで描いた行の矩形（スクリプトの click:<row> に使う）
     row_rects: Vec<(usize, egui::Rect)>,
     last_copied: String,
@@ -889,6 +891,8 @@ impl App {
             thumb_pending: Default::default(),
             ui_script: std::env::var("ACCIO_UI_SCRIPT").ok().map(|s| s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default(),
             ui_script_wait: 30,
+            ui_script_until: None,
+            ui_trace: crate::ui_trace::Trace::from_env(),
             row_rects: Vec::new(),
             last_copied: String::new(),
             pinned,
@@ -1145,6 +1149,9 @@ impl App {
         }
         // スクリプト実行中は OS のフォーカス状態に左右されないようにする（egui はフォーカス喪失で入力を落とす）
         raw.focused = true;
+        if let Some(viewport) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+            viewport.focused = Some(true);
+        }
         raw.events.retain(|e| !matches!(e, egui::Event::WindowFocused(false)));
         // shot:<file> の結果（フレームの画像）を PNG に保存する
         for e in &raw.events {
@@ -1161,6 +1168,13 @@ impl App {
                 }
             }
         }
+        if let Some(until) = self.ui_script_until {
+            if Instant::now() < until {
+                ctx.request_repaint_after(Duration::from_millis(16));
+                return;
+            }
+            self.ui_script_until = None;
+        }
         if self.ui_script_wait > 0 {
             self.ui_script_wait -= 1;
             ctx.request_repaint();
@@ -1172,6 +1186,7 @@ impl App {
         let (cmd, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
         match cmd {
             "wait" => self.ui_script_wait = arg.parse().unwrap_or(10),
+            "wait-ms" => self.ui_script_until = Some(Instant::now() + Duration::from_millis(arg.parse::<u32>().unwrap_or(10) as u64)),
             "text" => {
                 raw.events.push(egui::Event::Text(arg.to_string()));
                 self.ui_script_wait = 5;
@@ -2017,6 +2032,7 @@ impl eframe::App for App {
             self.runcount_sorted = None;
         }
         self.sync_selection(&result);
+        if let Some(trace) = &mut self.ui_trace { trace.mark("selection"); }
         let n_hits = result.as_ref().map(|r| r.hits.len()).unwrap_or(0);
         let page = 20i64;
 
@@ -3369,7 +3385,13 @@ impl eframe::App for App {
             self.selected_row = None;
         }
 
+        if let Some(trace) = &mut self.ui_trace { trace.mark("draw"); }
         self.maybe_submit();
+        if let Some(trace) = &mut self.ui_trace {
+            trace.finish(ctx, &self.query, self.searcher.busy.load(Ordering::Relaxed) != 0,
+                result.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
+                result.as_ref().map_or(0, |r| r.total), result.as_ref().map_or(0.0, |r| r.elapsed_ms));
+        }
         if self.pinned && self.mode_applied == Some(true) {
             if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
                 self.last_rect = Some((rect.min.x, rect.min.y, rect.width(), rect.height()));
@@ -3384,6 +3406,7 @@ impl eframe::App for App {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.run_ui_script(ctx, raw_input);
+        if let Some(trace) = &mut self.ui_trace { trace.begin(raw_input); }
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
