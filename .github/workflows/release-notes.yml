@@ -1,0 +1,42 @@
+name: Publish release notes
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published version, for example v0.2.2"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  notes:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        with:
+          script: |
+            const fs = require('node:fs/promises');
+            const tag = process.env.RELEASE_TAG;
+            if (!/^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?$/.test(tag)) {
+              throw new Error('Invalid release tag');
+            }
+            const body = await fs.readFile(`docs/releases/${tag}.md`, 'utf8');
+            if (!body.trim()) throw new Error('Release notes are empty');
+            const {data: release} = await github.rest.repos.getReleaseByTag({...context.repo, tag});
+            if (release.draft || release.author.login !== 'github-actions[bot]') {
+              throw new Error('Expected a published Actions release');
+            }
+            await github.rest.repos.updateRelease({...context.repo, release_id: release.id, body});

@@ -3,36 +3,105 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: build and publish (windows)
+    name: build and package (windows)
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: check release
+        id: check
+        shell: pwsh
+        run: |
+          $arguments = @{OutputPath = "release-notes.md"}
+          if ($env:GITHUB_EVENT_NAME -eq "push") { $arguments.Tag = $env:GITHUB_REF_NAME }
+          $release = ./scripts/check-release.ps1 @arguments
+          "version=$($release.Version)" >> $env:GITHUB_OUTPUT
+          "tag=$($release.Tag)" >> $env:GITHUB_OUTPUT
+          "prerelease=$($release.Prerelease.ToString().ToLower())" >> $env:GITHUB_OUTPUT
       - name: build (release)
-        run: cargo build --release -p accio
+        run: cargo build --locked --release -p accio
       - name: package
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = '${{ steps.check.outputs.tag }}'
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/accio.exe dist/
           Copy-Item README.md, README.ja.md, LICENSE, NOTICE dist/
           Copy-Item -Recurse docs dist/docs
+          if (Test-Path dist/docs/.notes) {
+            Remove-Item -Recurse -Force dist/docs/.notes
+          }
           Compress-Archive -Path dist/* -DestinationPath "accio-$tag-windows-x64.zip"
           Copy-Item target/release/accio.exe "accio-$tag-windows-x64.exe"
-          Get-FileHash "accio-$tag-windows-x64.zip", "accio-$tag-windows-x64.exe" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } | Set-Content SHA256SUMS.txt
+          $lines = Get-FileHash "accio-$tag-windows-x64.zip", "accio-$tag-windows-x64.exe" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" }
+          [IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          if-no-files-found: error
+          path: |
+            accio-v*-windows-x64.zip
+            accio-v*-windows-x64.exe
+            SHA256SUMS.txt
+            release-notes.md
+
+  publish:
+    name: publish
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+      - name: verify checksums
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS.txt
+      - name: check existing release
+        id: existing
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = context.ref.replace('refs/tags/', '');
+            const releases = await github.paginate(github.rest.repos.listReleases, {...context.repo, per_page: 100});
+            const matching = releases.filter(r => r.tag_name === tag);
+            const release = matching.find(r => !r.draft) || matching[0];
+            if (release && release.author.login !== 'github-actions[bot]') {
+              throw new Error('Release must be created by Actions, not from a manually created draft.');
+            }
+            core.setOutput('published', release && !release.draft ? 'true' : 'false');
       - name: release
+        if: steps.existing.outputs.published != 'true'
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: accio ${{ needs.build.outputs.version }}
+          tag_name: ${{ needs.build.outputs.tag }}
+          body_path: dist/release-notes.md
+          generate_release_notes: false
+          prerelease: ${{ needs.build.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
           files: |
-            accio-${{ github.ref_name }}-windows-x64.zip
-            accio-${{ github.ref_name }}-windows-x64.exe
-            SHA256SUMS.txt
+            dist/accio-${{ github.ref_name }}-windows-x64.zip
+            dist/accio-${{ github.ref_name }}-windows-x64.exe
+            dist/SHA256SUMS.txt

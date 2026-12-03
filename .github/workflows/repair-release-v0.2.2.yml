@@ -1,0 +1,54 @@
+name: Repair v0.2.2 release metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Type v0.2.2 to recreate its publication without changing the tag or files"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}-v0.2.2
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'v0.2.2'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: verify and back up existing release
+        id: backup
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const repair = require('./scripts/migrations/release-v0.2.2.cjs');
+            const result = await repair.prepare({github, context, core});
+            core.setOutput('already_repaired', result.alreadyRepaired ? 'true' : 'false');
+      - uses: actions/upload-artifact@v4
+        if: steps.backup.outputs.already_repaired != 'true'
+        with:
+          name: release-v0.2.2-backup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-backup/
+          if-no-files-found: error
+          retention-days: 90
+      - name: recreate publication from verified files
+        if: steps.backup.outputs.already_repaired != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const repair = require('./scripts/migrations/release-v0.2.2.cjs');
+            await repair.publish({github, context, core});
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.backup.outputs.already_repaired != 'true'
+        with:
+          name: release-v0.2.2-result-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-backup/result.json
+          if-no-files-found: ignore
+          retention-days: 90
