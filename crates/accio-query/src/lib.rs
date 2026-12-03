@@ -179,9 +179,9 @@ fn global_name_order(keys: &[(usize, u64)], vols: &[&accio_index::VolumeIndex], 
         bits[vi].as_ref().is_some_and(|b| (id as usize) < b.len && b.get(id as usize))
     });
     let seek = |vi: usize, from: usize| -> Option<Option<usize>> {
-        for pos in from..vols[vi].order_name.len() {
+        for (pos, &id) in vols[vi].order_name.iter().enumerate().skip(from) {
             if pos.is_multiple_of(4096) && cancel() { return None; }
-            if contains(vi, vols[vi].order_name[pos]) { return Some(Some(pos)); }
+            if contains(vi, id) { return Some(Some(pos)); }
         }
         Some(None)
     };
