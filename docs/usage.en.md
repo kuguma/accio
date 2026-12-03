@@ -4,14 +4,21 @@ accio accepts everything you already do in Everything 1.4. This page lists what 
 
 ## Starting
 
-- Running `accio.exe` asks for elevation (reading the raw MFT and the USN journal needs administrator rights). The first start scans every volume (about 13 s for a 17M-record volume); afterwards the saved index loads in about a second and search is available immediately.
+- Running the executable asks for elevation (reading the raw MFT and the USN journal needs administrator rights). The first start scans every volume; subsequent starts load saved indexes. Each volume becomes searchable as it loads.
 - You can search while a scan is running; entries that have already arrived are matched.
 - Settings and data live in `%LOCALAPPDATA%\accio` (`accio.ini`, `*.accio` indexes, `accio.log`, `Run History.csv`).
 - To keep the UI unelevated, enable the privilege-separated indexer in Settings: `accio -indexer` runs headless with the highest privileges and the UI follows its index files (`use_indexer=1`).
 - With an empty search box (and the filter set to "all") nothing is listed.
 
+## Updating
+
+Use the standalone `.exe` or the documentation `.zip` from the [latest release](https://github.com/kuguma/accio/releases/latest). Quit accio through the tray menu or Ctrl+Q, replace the executable at the same path and filename, then restart it. Closing the window can leave accio running in the tray, which prevents replacing the executable.
+
+Keep the settings, history and indexes in `%LOCALAPPDATA%\accio`. Releases that change the index format rebuild the index.
+
 ## The window
 
+- Results update as you type. You can keep editing while a search is running; previous results can remain visible briefly until the new results are ready.
 - The window is a search bar and results, nothing else. Every search option (match case, path, regex, drives, sort, filter, view, bookmarks, settings…) lives in the hamburger menu (≡) at the left of the search bar.
 - **Pinned** (default): a normal window. The column table, preview pane, thumbnails and tabs are available, and it can stay open as a file browser.
 - **Unpinned** (Ctrl+Shift+P, or "Pin" at the right of the search bar): a Spotlight-style floating panel. Only the search box appears near the top of the screen and results grow below it as you type. Esc, or touching anything else (losing focus), hides it; the hotkey or the tray icon brings it back.
