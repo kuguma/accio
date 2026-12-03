@@ -51,7 +51,7 @@ Everything is still faster on a few shapes of query (wildcard-only, single chara
 
 ## Install
 
-Download `accio.exe` from the [latest release](https://github.com/kuguma/accio/releases) and run it. On first start accio asks for elevation (reading the MFT and the USN journal requires administrator rights), scans all fixed NTFS/ReFS volumes once, and then stays in the tray. Settings and indexes live in `%LOCALAPPDATA%\accio`.
+Download the standalone `accio-v<version>-windows-x64.exe` or the documentation bundle `accio-v<version>-windows-x64.zip` from the [latest release](https://github.com/kuguma/accio/releases/latest). For an existing installation, follow the [update instructions](docs/usage.en.md#updating). Run the executable to start accio. On first start accio asks for elevation (reading the MFT and the USN journal requires administrator rights), scans all fixed NTFS/ReFS volumes once, and then stays in the tray. Settings and indexes live in `%LOCALAPPDATA%\accio`.
 
 If you do not want the UI to run elevated, enable the privilege-separated indexer in Settings: a headless `accio -indexer` keeps the index up to date and the non-elevated UI follows it.
 
@@ -61,7 +61,7 @@ If you do not want the UI to run elevated, enable the privilege-separated indexe
 cargo build --release -p accio
 ```
 
-Requires a Rust toolchain on Windows. `cargo test` runs the whole suite without administrator rights (it uses a small NTFS test image).
+Requires Rust on Windows. `rust-toolchain.toml` pins the toolchain and required components. `cargo test` runs the whole suite without administrator rights (it uses a small NTFS test image).
 
 ## Features
 

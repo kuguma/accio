@@ -2,7 +2,7 @@
 //! 結果は ArcSwap で公開し、UI は毎フレーム読むだけ。
 
 use accio_index::Index;
-use accio_query::{search, Request, Response};
+use accio_query::{prepare_name_order, search_incremental as search, Request, Response, SortKey};
 use arc_swap::ArcSwapOption;
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,30 +31,45 @@ impl Searcher {
         let worker = me.clone();
         std::thread::Builder::new()
             .name("search".into())
-            .spawn(move || loop {
-                let (my_gen, req) = {
-                    let mut p = worker.pending.lock();
-                    while p.is_none() {
-                        worker.cv.wait(&mut p);
+            .spawn(move || {
+                crate::background::search();
+                loop {
+                    let (my_gen, req) = {
+                        let mut p = worker.pending.lock();
+                        while p.is_none() {
+                            worker.cv.wait(&mut p);
+                        }
+                        p.take().unwrap()
+                    };
+                    worker.busy.store(1, Ordering::Relaxed);
+                    let vols = index.snapshot();
+                    let idx_gen = index_gen.load(Ordering::Relaxed);
+                    let cancel = || worker.gen.load(Ordering::Acquire) != my_gen;
+                    let req = Request { index_generation: idx_gen.max(1), ..req };
+                    // 検索の panic で検索スレッドを失わない（索引の不整合は検索結果なしとして扱い、ログに残る）
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search(&vols, &req, &cancel)));
+                    let mut published = false;
+                    if let Ok(Some(r)) = outcome {
+                        let retired = {
+                            let _pending = worker.pending.lock();
+                            if !cancel() {
+                                let retired = worker.result.swap(Some(Arc::new(r)));
+                                worker.result_gen.store(idx_gen, Ordering::Relaxed);
+                                published = true;
+                                retired
+                            } else {
+                                None
+                            }
+                        };
+                        // A large result can take time to free; never hold up submit().
+                        drop(retired);
                     }
-                    p.take().unwrap()
-                };
-                worker.busy.store(1, Ordering::Relaxed);
-                let vols = index.snapshot();
-                let idx_gen = index_gen.load(Ordering::Relaxed);
-                let cancel = || worker.gen.load(Ordering::Acquire) != my_gen;
-                let req = Request { index_generation: idx_gen.max(1), ..req };
-                // 検索の panic で検索スレッドを失わない（索引の不整合は検索結果なしとして扱い、ログに残る）
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search(&vols, &req, &cancel)));
-                if let Ok(Some(r)) = outcome {
-                    let _pending = worker.pending.lock();
-                    if !cancel() {
-                        worker.result.store(Some(Arc::new(r)));
-                        worker.result_gen.store(idx_gen, Ordering::Relaxed);
+                    worker.busy.store(0, Ordering::Relaxed);
+                    repaint();
+                    if published && !cancel() && req.sort.key == SortKey::Name {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_name_order(&vols, &cancel)));
                     }
                 }
-                worker.busy.store(0, Ordering::Relaxed);
-                repaint();
             })
             .unwrap();
         me

@@ -147,20 +147,52 @@ fn dir_rank(g: &accio_index::VolumeIndex, key: usize) -> std::sync::Arc<Vec<u32>
 /// 全ボリューム横断の名前順（(ボリューム番号 << 32 | エントリ) の列）。鍵は各ボリュームの (Arc アドレス, 順列の版)。
 type GlobalOrderKey = Vec<(usize, u64)>;
 static GLOBAL_NAME_ORDER: parking_lot::Mutex<Option<(GlobalOrderKey, std::sync::Arc<Vec<u64>>)>> = parking_lot::Mutex::new(None);
+static ACTIVE_SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WARMUP_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn global_name_order(keys: &[(usize, u64)], vols: &[&accio_index::VolumeIndex]) -> std::sync::Arc<Vec<u64>> {
+struct ActiveSearch;
+impl ActiveSearch {
+    fn new() -> Self {
+        ACTIVE_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        WARMUP_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for ActiveSearch {
+    fn drop(&mut self) {
+        ACTIVE_SEARCHES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn global_name_order(keys: &[(usize, u64)], vols: &[&accio_index::VolumeIndex], filter: Option<&[Option<bitset::Bitset>]>, cancel: eval::Cancel) -> Option<std::sync::Arc<Vec<u64>>> {
     if let Some((k, v)) = GLOBAL_NAME_ORDER.lock().as_ref() {
         if k.as_slice() == keys {
-            return v.clone();
+            return Some(v.clone());
         }
     }
     let t = Instant::now();
-    let total: usize = vols.iter().map(|g| g.order_name.len()).sum();
+    let total: usize = match filter {
+        Some(bits) => bits.iter().flatten().map(|b| b.count()).sum(),
+        None => vols.iter().map(|g| g.order_name.len()).sum(),
+    };
+    let contains = |vi: usize, id: u32| filter.is_none_or(|bits| {
+        bits[vi].as_ref().is_some_and(|b| (id as usize) < b.len && b.get(id as usize))
+    });
+    let seek = |vi: usize, from: usize| -> Option<Option<usize>> {
+        for (pos, &id) in vols[vi].order_name.iter().enumerate().skip(from) {
+            if pos.is_multiple_of(4096) && cancel() { return None; }
+            if contains(vi, id) { return Some(Some(pos)); }
+        }
+        Some(None)
+    };
     let mut merged: Vec<u64> = Vec::with_capacity(total);
     let nonempty: Vec<usize> = (0..vols.len()).filter(|&vi| !vols[vi].order_name.is_empty()).collect();
     if nonempty.len() == 1 {
         let vi = nonempty[0];
-        merged.extend(vols[vi].order_name.iter().map(|&e| ((vi as u64) << 32) | e as u64));
+        for chunk in vols[vi].order_name.chunks(4096) {
+            if cancel() { return None; }
+            merged.extend(chunk.iter().filter(|&&e| contains(vi, e)).map(|&e| ((vi as u64) << 32) | e as u64));
+        }
     } else {
         struct Head<'a> {
             name: &'a [u8],
@@ -186,20 +218,25 @@ fn global_name_order(keys: &[(usize, u64)], vols: &[&accio_index::VolumeIndex]) 
         }
         let mut heap = std::collections::BinaryHeap::with_capacity(nonempty.len());
         for &vi in &nonempty {
-            heap.push(Head { name: vols[vi].lower_name(vols[vi].order_name[0]), vi, pos: 0 });
+            if let Some(pos) = seek(vi, 0)? {
+                heap.push(Head { name: vols[vi].lower_name(vols[vi].order_name[pos]), vi, pos });
+            }
         }
         while let Some(Head { vi, pos, .. }) = heap.pop() {
+            if merged.len().is_multiple_of(4096) && cancel() { return None; }
             merged.push(((vi as u64) << 32) | vols[vi].order_name[pos] as u64);
-            let next = pos + 1;
-            if next < vols[vi].order_name.len() {
+            if let Some(next) = seek(vi, pos + 1)? {
                 heap.push(Head { name: vols[vi].lower_name(vols[vi].order_name[next]), vi, pos: next });
             }
         }
     }
-    log::info!("名前順の全体マージ {} 件 {:.2}s", merged.len(), t.elapsed().as_secs_f64());
+    log::debug!("名前順のマージ {} 件 (filtered={}) {:.2}s", merged.len(), filter.is_some(), t.elapsed().as_secs_f64());
+    if cancel() { return None; }
     let arc = std::sync::Arc::new(merged);
-    *GLOBAL_NAME_ORDER.lock() = Some((keys.to_vec(), arc.clone()));
-    arc
+    if filter.is_none() {
+        *GLOBAL_NAME_ORDER.lock() = Some((keys.to_vec(), arc.clone()));
+    }
+    Some(arc)
 }
 
 /// 拡張子の先頭 8 バイトを整数化（比較を速くする）。
@@ -255,7 +292,36 @@ pub fn highlight_needles(query: &str) -> Vec<String> {
 
 
 pub fn search(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel) -> Option<Response> {
+    let _active = ActiveSearch::new();
+    search_impl(volumes, req, cancel, false)
+}
+
+/// 最新の入力を優先し、冷えた名前順キャッシュではヒットだけをマージする。
+pub fn search_incremental(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel) -> Option<Response> {
+    search_impl(volumes, req, cancel, true)
+}
+
+/// 結果の公開後、入力が途切れている間に全体の名前順を準備する。索引のロックは待たない。
+pub fn prepare_name_order(volumes: &[SharedVolume], cancel: eval::Cancel) -> Option<()> {
+    let generation = WARMUP_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let interrupted = || cancel()
+        || ACTIVE_SEARCHES.load(std::sync::atomic::Ordering::SeqCst) != 0
+        || WARMUP_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation;
+    if interrupted() { return None; }
+    let guards: Option<Vec<_>> = volumes.iter().map(|v| v.try_read()).collect();
+    let guards = guards?;
+    if guards.iter().any(|g| g.order_name.is_empty()) { return None; }
+    let keys: Vec<_> = volumes.iter().zip(&guards)
+        .map(|(v, g)| (std::sync::Arc::as_ptr(v) as usize, ((g.order_name.len() as u64) << 32) | g.order_covers as u64)).collect();
+    let refs: Vec<_> = guards.iter().map(|g| &**g).collect();
+    // Foreground API searches interrupt preparation instead of building the same order twice.
+    global_name_order(&keys, &refs, None, &interrupted)?;
+    Some(())
+}
+
+fn search_impl(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel, incremental: bool) -> Option<Response> {
     let t0 = Instant::now();
+    if cancel() { return None; }
     let prefix = search_prefix();
     let parsed = if prefix.is_empty() { parser::parse(&req.query) } else { parser::parse(&format!("{prefix} {}", req.query)) };
     let limit = eval::count_limit(&parsed.root).map(|c| c as usize);
@@ -322,7 +388,8 @@ pub fn search(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel) -> 
         let b = b.as_ref().unwrap();
         let g = &guards[vi];
         hits.reserve(b.count());
-        for i in b.iter_ones() {
+        for (count, i) in b.iter_ones().enumerate() {
+            if count.is_multiple_of(4096) && cancel() { return None; }
             if g.is_dir(i as u32) {
                 folders += 1;
             } else {
@@ -350,9 +417,14 @@ pub fn search(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel) -> 
                     .map(|(v, g)| (std::sync::Arc::as_ptr(v) as usize, ((g.order_name.len() as u64) << 32) | g.order_covers as u64))
                     .collect();
                 let refs: Vec<&accio_index::VolumeIndex> = guards.iter().map(|g| &**g).collect();
-                let global = global_name_order(&keys, &refs);
+                // 冷えたキャッシュで少数のヒットのために全索引をマージしない。
+                // ヒットが過半数なら全体順を作って以後の検索で共有する。
+                let order_len: usize = guards.iter().map(|g| g.order_name.len()).sum();
+                let filter = (incremental && total < order_len / 2).then_some(per_vol.as_slice());
+                let global = global_name_order(&keys, &refs, filter, cancel)?;
                 let mut out: Vec<Hit> = Vec::with_capacity(total);
-                for &packed in global.iter() {
+                for (count, &packed) in global.iter().enumerate() {
+                    if count.is_multiple_of(4096) && cancel() { return None; }
                     let vi = (packed >> 32) as usize;
                     let id = packed as u32;
                     if let Some(Some(b)) = per_vol.get(vi) {
@@ -366,6 +438,7 @@ pub fn search(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel) -> 
                 for (vi, g) in guards.iter().enumerate() {
                     if let Some(b) = per_vol[vi].as_ref() {
                         for i in g.order_covers..g.len() {
+                            if i.is_multiple_of(4096) && cancel() { return None; }
                             if b.get(i) {
                                 tail.push(Hit { vol: vi as u16, id: i as u32 });
                             }
@@ -446,6 +519,7 @@ pub fn search(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel) -> 
             }
         }
     }
+    if cancel() { return None; }
     if t0.elapsed() > std::time::Duration::from_secs(1) {
         log::info!(
             "検索が遅い: {:?} {:?} {} 件: ロック待ち {:.2}s, 評価+収集 {:.2}s, 並べ替え {:.2}s",

@@ -51,7 +51,7 @@ Everything は Windows で最速のファイル検索ですが、大きなボリ
 
 ## インストール
 
-[最新リリース](https://github.com/kuguma/accio/releases)から `accio.exe` をダウンロードして実行します。初回起動時に昇格（UAC）を求めます（MFT と USN ジャーナルの読み取りに管理者権限が要るため）。固定ディスクの NTFS/ReFS ボリュームを一度スキャンしたあとはトレイに常駐します。設定と索引は `%LOCALAPPDATA%\accio` に置かれます。
+[最新リリース](https://github.com/kuguma/accio/releases/latest)から単体の `accio-v<version>-windows-x64.exe`、またはドキュメント付きの `accio-v<version>-windows-x64.zip` をダウンロードします。既存版からの更新は[更新手順](docs/usage.md#更新)を参照してください。初回起動時に昇格（UAC）を求めます（MFT と USN ジャーナルの読み取りに管理者権限が要るため）。固定ディスクの NTFS/ReFS ボリュームを一度スキャンしたあとはトレイに常駐します。設定と索引は `%LOCALAPPDATA%\accio` に置かれます。
 
 UI を昇格させたくない場合は、設定の「昇格インデクサ」を有効にしてください。ウィンドウなしの `accio -indexer` が索引を保守し、非昇格の UI がそれを追従します。
 
@@ -61,7 +61,7 @@ UI を昇格させたくない場合は、設定の「昇格インデクサ」�
 cargo build --release -p accio
 ```
 
-Windows 上の Rust ツールチェーンが必要です。`cargo test` は管理者権限なしで全テストを通せます（小さな NTFS テストイメージを使います）。
+Windows 上の Rust が必要です。使用するツールチェーンと必要なコンポーネントは `rust-toolchain.toml` で固定しています。`cargo test` は管理者権限なしで全テストを通せます（小さな NTFS テストイメージを使います）。
 
 ## 機能
 

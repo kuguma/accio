@@ -72,14 +72,14 @@ def thread_priorities(pid):
     return out
 
 
-def bench_search():
+def bench_search(instance="resident-probe"):
     import ipc3_client as ipc
     ipc.kernel32.CreateFileW.restype = w.HANDLE
     ipc.kernel32.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
     ipc.kernel32.ReadFile.argtypes = [w.HANDLE, c.c_void_p, w.DWORD, c.POINTER(w.DWORD), c.c_void_p]
     ipc.kernel32.WriteFile.argtypes = ipc.kernel32.ReadFile.argtypes
     ipc.kernel32.CloseHandle.argtypes = [w.HANDLE]
-    handle, _ = ipc.connect("resident-probe")
+    handle, _ = ipc.connect(instance)
     results = {}
     try:
         for query in ["report", "windows update", "ext:pdf", "*.dll", r"regex:^lib.*\.a$"]:
@@ -140,12 +140,13 @@ def main():
     p.add_argument("--bench-search", action="store_true")
     p.add_argument("--screenshot", type=Path)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--commit")
     args = p.parse_args()
     if args.elevated and not c.windll.shell32.IsUserAnAdmin():
         p.error("--live-usn requires an already elevated terminal")
     report = {"exe": str(args.exe.resolve()), "time": time.time(), "elevated": args.elevated,
               "sha256": hashlib.sha256(args.exe.read_bytes()).hexdigest(),
-              "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True).strip()}
+              "commit": args.commit or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True).strip()}
     proc, handle = None, None
     with tempfile.TemporaryDirectory(prefix="accio-resident-") as tmp:
         data = Path(tmp)
