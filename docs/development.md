@@ -1,6 +1,6 @@
 # accio 開発の入口
 
-コマンドはすべて mise のタスクに集約してある（`mise tasks` で一覧、各タスクの description が説明）。
+コマンドはすべて mise のタスクに集約してある（`mise tasks` で一覧、各タスクの description が説明）。Rust は `rust-toolchain.toml` の指定を使い、CI とリリースも同じツールチェーンでビルドする。
 
 - `mise run test`: ワークスペースのテスト。NTFS テストイメージ `testdata/testfs1.ntfs`（ntfs crate 由来、512B セクタ 2MiB）に対してスキャン→索引→検索まで通す。USN 適用は偽のレコード源で検証する。
 - `mise run bench`: 合成 1500 万件での検索・保存・読込のレイテンシ計測（`docs/adr/0002` の数値の再現）。

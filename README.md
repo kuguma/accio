@@ -61,7 +61,7 @@ If you do not want the UI to run elevated, enable the privilege-separated indexe
 cargo build --release -p accio
 ```
 
-Requires a Rust toolchain on Windows. `cargo test` runs the whole suite without administrator rights (it uses a small NTFS test image).
+Requires Rust on Windows. `rust-toolchain.toml` pins the toolchain and required components. `cargo test` runs the whole suite without administrator rights (it uses a small NTFS test image).
 
 ## Features
 

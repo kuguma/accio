@@ -61,7 +61,7 @@ UI を昇格させたくない場合は、設定の「昇格インデクサ」�
 cargo build --release -p accio
 ```
 
-Windows 上の Rust ツールチェーンが必要です。`cargo test` は管理者権限なしで全テストを通せます（小さな NTFS テストイメージを使います）。
+Windows 上の Rust が必要です。使用するツールチェーンと必要なコンポーネントは `rust-toolchain.toml` で固定しています。`cargo test` は管理者権限なしで全テストを通せます（小さな NTFS テストイメージを使います）。
 
 ## 機能
 
