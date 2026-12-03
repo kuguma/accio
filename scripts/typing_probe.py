@@ -33,9 +33,44 @@ u.SetForegroundWindow.argtypes = [w.HWND]
 u.GetForegroundWindow.restype = w.HWND
 u.SendInput.argtypes = [w.UINT, c.POINTER(Input), c.c_int]
 u.SendNotifyMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+u.PeekMessageW.argtypes = [c.POINTER(w.MSG), w.HWND, w.UINT, w.UINT, w.UINT]
+u.AttachThreadInput.argtypes = [w.DWORD, w.DWORD, w.BOOL]
+u.BringWindowToTop.argtypes = [w.HWND]
+u.SetFocus.argtypes = [w.HWND]
+c.windll.kernel32.GetSystemTimePreciseAsFileTime.argtypes = [c.POINTER(w.FILETIME)]
+
+
+def clock_ms():
+    value = w.FILETIME()
+    c.windll.kernel32.GetSystemTimePreciseAsFileTime(c.byref(value))
+    return (((value.dwHighDateTime << 32) | value.dwLowDateTime) - 116444736000000000) / 10000
+
+
+def focus_window(hwnd):
+    # AttachThreadInput requires a message queue even in a console-only driver.
+    message = w.MSG()
+    u.PeekMessageW(c.byref(message), None, 0, 0, 0)
+    current = c.windll.kernel32.GetCurrentThreadId()
+    threads = {u.GetWindowThreadProcessId(u.GetForegroundWindow(), None),
+               u.GetWindowThreadProcessId(hwnd, None)} - {0, current}
+    attached = []
+    try:
+        for thread in threads:
+            if not u.AttachThreadInput(current, thread, True):
+                raise c.WinError(c.get_last_error())
+            attached.append(thread)
+        u.BringWindowToTop(hwnd)
+        u.SetForegroundWindow(hwnd)
+        u.SetFocus(hwnd)
+    finally:
+        for thread in reversed(attached):
+            u.AttachThreadInput(current, thread, False)
+    if u.GetForegroundWindow() != hwnd:
+        raise RuntimeError("Could not activate the probe window")
 
 
 def send_key(hwnd, ch=None, vk=0):
+    driver_start = time.perf_counter()
     if u.GetForegroundWindow() != hwnd:
         raise RuntimeError("Probe window lost foreground; refusing to type into another application")
     scan, flags = (ord(ch), 4) if ch is not None else (0, 0)
@@ -43,8 +78,12 @@ def send_key(hwnd, ch=None, vk=0):
     for event, up in zip(events, [0, 2]):
         event.type = 1
         event.data.keyboard = KeyboardInput(vk, scan, flags | up, 0, 0)
+    api_start = time.perf_counter()
     if u.SendInput(2, events, c.sizeof(Input)) != 2:
         raise c.WinError()
+    finished = time.perf_counter()
+    return {"accepted_ms": clock_ms(), "api_ms": (finished - api_start) * 1000,
+            "driver_ms": (finished - driver_start) * 1000}
 
 
 def percentile(values, p):
@@ -76,7 +115,8 @@ def main():
     report = {"time": time.time(), "sha256": hashlib.sha256(args.exe.read_bytes()).hexdigest(),
               "commit": args.commit or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
               "sort": args.sort, "floating": args.floating, "interval_ms": None if args.scripted else args.interval_ms,
-              "mode": "egui-script" if args.scripted else "native-keyboard"}
+              "mode": "egui-script" if args.scripted else "native-keyboard",
+              "input_clock": "GetSystemTimePreciseAsFileTime"}
     sent = []
     proc = None
     with tempfile.TemporaryDirectory(prefix="accio-typing-") as tmp:
@@ -99,7 +139,7 @@ def main():
                 commands.extend(f"text:{ch}" for ch in word)
                 commands.append("wait-ms:1000" if word == "windows" else "wait-ms:550")
                 commands.extend("key:Backspace" for _ in range(min(3, len(word))))
-                commands.append("wait-ms:250")
+                commands.append("wait-ms:1000" if word == "windows" else "wait-ms:250")
                 scripted_query = word[:-min(3, len(word))]
         if scripted_query:
             commands.append("key:Escape")
@@ -109,8 +149,11 @@ def main():
             commands.extend([f"shot:{args.output.with_suffix('.png')}", "wait:5"])
         commands.extend([f"dump:{ready}", "wait:10000000", "exit"])
         env = dict(os.environ, ACCIO_NO_ELEVATE="1", ACCIO_DATA_DIR=str(data),
-                   ACCIO_UI_TRACE=str(trace_path),
-                   ACCIO_UI_SCRIPT=";".join(commands) if args.scripted else "wait:10000000;exit")
+                   ACCIO_UI_TRACE=str(trace_path))
+        if args.scripted:
+            env["ACCIO_UI_SCRIPT"] = ";".join(commands)
+        else:
+            env.pop("ACCIO_UI_SCRIPT", None)
         try:
             proc = subprocess.Popen([str(args.exe.resolve()), "-instance", "typing-probe"], env=env)
             if args.scripted:
@@ -136,21 +179,13 @@ def main():
                 if not hwnd:
                     raise RuntimeError("UI window did not appear")
                 time.sleep(12)
-                u.SetForegroundWindow(hwnd)
-                if u.GetForegroundWindow() != hwnd:
-                    current = c.windll.kernel32.GetCurrentThreadId()
-                    foreground = u.GetWindowThreadProcessId(u.GetForegroundWindow(), None)
-                    u.AttachThreadInput(current, foreground, True)
-                    try:
-                        u.SetForegroundWindow(hwnd)
-                    finally:
-                        u.AttachThreadInput(current, foreground, False)
+                focus_window(hwnd)
                 time.sleep(.2)
                 query = ""
                 def text(ch, query):
-                    stamp = time.time() * 1000
-                    send_key(hwnd, vk=8) if ch == "\b" else send_key(hwnd, ch)
-                    sent.append({"time_ms": stamp, "query": query})
+                    stamp = clock_ms()
+                    timing = send_key(hwnd, vk=8) if ch == "\b" else send_key(hwnd, ch)
+                    sent.append({"time_ms": stamp, "query": query, **timing})
                 def clear():
                     if not query:
                         return
@@ -171,8 +206,8 @@ def main():
                             query = query[:-1]
                             text("\b", query)
                             time.sleep(args.interval_ms / 1000)
-                        sent[-1]["hold_ms"] = 250
-                        time.sleep(.25)
+                        sent[-1]["hold_ms"] = 1000 if word == "windows" else 250
+                        time.sleep(sent[-1]["hold_ms"] / 1000)
                 clear()
                 query = ""
                 for ch in "report":
@@ -202,13 +237,24 @@ $g.Dispose(); $b.Dispose()
             report["exit_code"] = proc.returncode
             if args.screenshot and not args.output.with_suffix(".png").is_file():
                 raise RuntimeError("UI screenshot was not saved")
+        except Exception as exc:
+            report["error"] = str(exc)
+            report["sent"] = sent
+            raise
         finally:
             if proc and proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
+                try:
+                    subprocess.run([str(args.exe.resolve()), "-instance", "typing-probe", "-exit"],
+                                   env=env, timeout=10, check=True)
+                    proc.wait(timeout=10)
+                except (subprocess.SubprocessError, OSError):
+                    proc.kill()
+                    proc.wait(timeout=10)
             log = data / "accio.log"
             if log.exists():
                 args.output.with_suffix(".log").write_bytes(log.read_bytes())
+            if "error" in report:
+                args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     frames = list(csv.DictReader(trace_path.open(encoding="utf-8"), delimiter="\t"))
     for frame in frames:
         for key in ["time_ms", "frame_ms", "search_ms"]:
