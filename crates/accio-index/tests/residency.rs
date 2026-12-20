@@ -7,7 +7,7 @@ fn volume() -> VolumeIndex {
     let mut v = VolumeIndex::new(VolumeMeta {
         display_root: "T:".into(), next_usn: 42, ..Default::default()
     });
-    v.by_recno = vec![NONE; ROWS * 3];
+    v.by_recno = accio_index::column::Column::filled(ROWS * 3, NONE);
     v.by_recno[5] = 0;
     v
 }

@@ -19,6 +19,19 @@ fn main() -> Result<()> {
         let out = dst.join(entry.file_name());
         let t = Instant::now();
         let mut v = store::load(&path)?;
+        let mut aliases = 0;
+        let mut reused = 0;
+        let mut repeated = 0;
+        for (&rec, ids) in &v.multi {
+            let first = v.entry_by_recno(rec.into()).unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for &id in std::iter::once(&first).chain(ids) {
+                if v.frn(id) != v.frn(first) { reused += 1; }
+                if !seen.insert((v.frn(id), v.parent[id as usize], v.name(id))) { repeated += 1; }
+            }
+            aliases += ids.len();
+        }
+        println!("{}: extra links {aliases}, other sequence {reused}, exact duplicates {repeated}", v.meta.display_root);
         if v.len() != v.live_count() || !v.overflow.is_empty() {
             v.compact();
         }

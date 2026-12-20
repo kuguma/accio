@@ -192,7 +192,14 @@ impl Engine {
             .spawn(move || {
                 crate::background::enter();
                 me.status.lock().discovering = true;
-                let vols = discover_volumes(Duration::from_secs(5));
+                let mut vols = discover_volumes(Duration::from_secs(5));
+                // The one-time v4 import must not queue every small searchable
+                // drive behind the largest MFT on the machine.
+                vols.sort_by_cached_key(|v| {
+                    let path = me.store_path(v);
+                    if store::is_legacy(&path) { path.metadata().map_or(u64::MAX, |m| m.len()) }
+                    else if path.is_file() { 0 } else { u64::MAX }
+                });
                 {
                     let mut st = me.status.lock();
                     st.discovering = false;
@@ -566,7 +573,9 @@ impl Engine {
         // 1. 保存済み索引の読み込み
         let path = self.store_path(&info);
         let mut current: Option<SharedVolume> = None;
+        let mut dirty = false;
         if path.exists() {
+            let upgrade = store::is_legacy(&path);
             self.set_state(slot, |s| s.state = VolState::Loading);
             let t = Instant::now();
             match self.load_store(&path) {
@@ -583,6 +592,7 @@ impl Engine {
                         });
                         self.mark_ready();
                         self.bump();
+                        dirty = upgrade;
                         current = Some(shared);
                     } else {
                         log::warn!("{}: USN ジャーナルが巻き戻った/変わったため再スキャン", info.display_root());
@@ -613,10 +623,10 @@ impl Engine {
         // 2. 無ければ（または使えなければ）フルスキャン
         if current.is_none() {
             match self.full_scan(slot, &info, &journal, None) {
-                Ok(mut v) => {
+                Ok(v) => {
                     // 初回スキャン直後に保存しておく（次回起動を速くし、異常終了にも備える）
                     self.build_name_order(&v);
-                    self.save_volume(&mut v, &path);
+                    dirty = !self.save_volume(&v, &path);
                     current = Some(v);
                 }
                 Err(e) => {
@@ -631,7 +641,7 @@ impl Engine {
         let mut vol = current.unwrap();
         let mut buf = vec![0u8; 256 << 10];
         let mut last_save = Instant::now();
-        let mut dirty = false;
+        let mut last_freeze = Instant::now();
         let mut idle_ticks = 0u32;
         let mut misses = 0u64;
         let mut last_report = Instant::now();
@@ -742,11 +752,18 @@ impl Engine {
             if pressure {
                 self.maintenance.run(|| self.repack(&mut vol));
                 dirty = true;
+            } else if dirty && last_freeze.elapsed() >= Duration::from_secs(15) && accio_query::idle() {
+                // Do not wait for the next disk checkpoint to cool USN-dirtied
+                // pages. The volume owner is between batches, so no write
+                // request is queued ahead of foreground readers.
+                self.maintenance.run(|| vol.read().freeze());
+                if let Some(mut g) = vol.try_write() { g.cool(); }
+                last_freeze = Instant::now();
             }
             let want_save = self.save_requested.load(Ordering::Relaxed);
             if want_save != seen_save {
                 seen_save = want_save;
-                dirty = !self.save_volume(&mut vol, &path);
+                dirty = !self.save_volume(&vol, &path);
                 last_save = Instant::now();
             }
             let want_reindex = self.reindex_requested.load(Ordering::Relaxed);
@@ -754,9 +771,9 @@ impl Engine {
                 seen_reindex = want_reindex;
                 log::info!("{}: 再索引の要求", info.display_root());
                 match self.full_scan(slot, &info, &journal, Some(&vol)) {
-                    Ok(mut v) => {
+                    Ok(v) => {
                         self.build_name_order(&v);
-                        dirty = !self.save_volume(&mut v, &path);
+                        dirty = !self.save_volume(&v, &path);
                         vol = v;
                         last_save = Instant::now();
                     }
@@ -767,8 +784,6 @@ impl Engine {
             // （保存が無いと次回起動で USN が巻き戻ったとみなしてフルスキャンになる）
             let overdue = dirty && last_save.elapsed() > Duration::from_secs(300);
             if (dirty && last_save.elapsed() > self.save_settle && idle_ticks > 10) || overdue {
-                dirty = !self.save_volume(&mut vol, &path);
-                last_save = Instant::now();
                 let (n, covers) = {
                     let g = vol.read();
                     (g.len(), g.order_covers)
@@ -776,13 +791,16 @@ impl Engine {
                 if n - covers > 10_000 || (n - covers) * 100 > n {
                     self.build_name_order(&vol);
                 }
+                dirty = !self.save_volume(&vol, &path);
+                last_save = Instant::now();
+                last_freeze = last_save;
             }
             // 変化が続いている間は細かく、静かなら緩く
             let wait = if idle_ticks < 3 { 250 } else { 1000 };
             std::thread::sleep(Duration::from_millis(wait));
         }
         if dirty {
-            self.save_volume(&mut vol, &path);
+            self.save_volume(&vol, &path);
         }
     }
 
@@ -845,7 +863,7 @@ impl Engine {
         self.bump();
     }
 
-    fn save_volume(&self, vol: &mut SharedVolume, path: &std::path::Path) -> bool {
+    fn save_volume(&self, vol: &SharedVolume, path: &std::path::Path) -> bool {
         self.maintenance.run(|| {
             let t = Instant::now();
             self.sync_refs(vol);

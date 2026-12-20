@@ -99,8 +99,8 @@ fn write(v: &VolumeIndex, path: &Path) -> Result<()> {
     v.atime_s.write_to(&mut w.0)?;
     v.recno.write_to(&mut w.0)?;
     v.seq.write_to(&mut w.0)?;
-    w.flat(&v.name_off)?;
-    w.flat(&v.by_recno)?;
+    w.0.write_all(&(v.by_recno.len() as u64).to_le_bytes())?;
+    v.by_recno.write_to(&mut w.0)?;
     w.flat(&v.refs_ids)?;
     w.flat(&v.order_name)?;
     let links: Vec<[u32; 2]> = v.multi.iter().flat_map(|(&rec, ids)| ids.iter().map(move |&id| [rec, id])).collect();
@@ -137,6 +137,12 @@ fn values<T: Pod + Default>(data: &[u8]) -> Result<Vec<T>> {
 fn column<T: Pod + Default + Send + Sync>(data: &[u8]) -> Result<Column<T>> {
     ensure!(data.len().is_multiple_of(size_of::<T>()), "misaligned column");
     Ok(Column::from_bytes(data))
+}
+
+pub fn is_legacy(path: &Path) -> bool {
+    let mut header = [0; 8];
+    File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok()
+        && &header[..4] == MAGIC && header[4..] == 4u32.to_le_bytes()
 }
 
 pub fn load(path: &Path) -> Result<VolumeIndex> {
@@ -191,16 +197,19 @@ fn load_pages(mut r: impl Read, meta: VolumeMeta, live: usize) -> Result<VolumeI
         atime_s: Column::load(&mut r, n, false)?,
         recno: Column::load(&mut r, n, false)?,
         seq: Column::load(&mut r, n, false)?,
-        name_off: flat(&mut r)?,
-        by_recno: flat(&mut r)?,
+        name_off: crate::column::Offsets::cold(n),
+        by_recno: {
+            let records = u64::from_le_bytes(number(&mut r)?) as usize;
+            Column::load(&mut r, records, false)?
+        },
         refs_ids: flat(&mut r)?,
         order_name: flat(&mut r)?,
         ..Default::default()
     };
     v.order_covers = v.order_name.len();
-    ensure!(v.name_off.len() == n && v.order_covers <= n, "index lookup lengths");
-    ensure!(v.order_name.iter().all(|&id| (id as usize) < v.order_covers), "index name order");
+    ensure!(v.order_covers <= n, "index lookup lengths");
     ensure!(v.by_recno.iter().all(|&id| id == NONE || (id as usize) < n), "index record lookup");
+    ensure!(v.order_name.iter().all(|&id| (id as usize) < v.order_covers), "index name order");
     for [rec, id] in flat::<[u32; 2]>(&mut r)? {
         ensure!((id as usize) < n && (rec as usize) < v.by_recno.len(), "index link");
         v.multi.entry(rec).or_default().push(id);
@@ -219,10 +228,98 @@ fn load_pages(mut r: impl Read, meta: VolumeMeta, live: usize) -> Result<VolumeI
     Ok(v)
 }
 
+/// v4 appended new generations to the same record's hard-link list.
+/// Journal rows are in insertion order. Take the last generation (including
+/// deletions), never the highest sequence: the NTFS counter can wrap.
+/// Preserve distinct names and parents within a generation.
+fn repair_legacy_links(v: &mut VolumeIndex) -> bool {
+    if v.by_recno.is_empty() { return false; }
+    let before = v.live;
+    let mut newest = vec![NONE; v.by_recno.len()];
+    let mut extra = std::collections::HashMap::<u32, Vec<u32>>::new();
+    for i in (1..v.len()).rev() {
+        let rec = v.recno[i];
+        let Some(last) = newest.get_mut(rec as usize) else { continue };
+        if *last == NONE { *last = i as u32; }
+        if v.is_deleted(i as u32) { continue; }
+        if v.seq[i] != v.seq[*last as usize] {
+            v.flags[i] |= FLAG_DELETED;
+            v.live -= 1;
+        } else if v.is_deleted(*last) {
+            *last = i as u32;
+        } else if *last != i as u32 {
+            extra.entry(rec).or_default().push(i as u32);
+        }
+    }
+    // Two copies of the same directory can have children with different
+    // parent row IDs. Recheck links after redirecting those parents. Every
+    // non-final pass retires at least one directory.
+    let mut redirect = std::collections::HashMap::new();
+    let mut retained = Vec::<u32>::new();
+    loop {
+        for (&rec, links) in &mut extra {
+            retained.clear();
+            retained.push(newest[rec as usize]);
+            links.retain(|&id| {
+                let i = id as usize;
+                let target = retained.iter().copied().find(|&other| {
+                    v.parent[other as usize] == v.parent[i] && v.name(other) == v.name(id)
+                });
+                if let Some(target) = target {
+                    if v.is_dir(id) { redirect.insert(id, target); }
+                    v.flags[i] |= FLAG_DELETED;
+                    v.live -= 1;
+                    false
+                } else {
+                    retained.push(id);
+                    true
+                }
+            });
+        }
+        if redirect.is_empty() { break; }
+        extra.retain(|_, links| !links.is_empty());
+        for i in 1..v.len() {
+            if let Some(&target) = redirect.get(&v.parent[i]) { v.parent[i] = target; }
+        }
+        redirect.clear();
+    }
+    drop((newest, extra));
+    // Removing an obsolete directory must not turn its descendants into
+    // orphaned search hits or attach them to a later occupant of the slot.
+    // Resolve ancestry once, including children preceding their parents.
+    if before != v.live {
+        let mut keep = vec![None; v.len()];
+        keep[0] = Some(true);
+        let mut chain = Vec::new();
+        for i in 1..v.len() {
+            let mut k = i;
+            while keep[k].is_none() {
+                keep[k] = Some(false);
+                chain.push(k);
+                if v.is_deleted(k as u32) { break; }
+                let p = v.parent[k];
+                if p == NONE { keep[k] = Some(true); break; }
+                if p as usize >= v.len() { break; }
+                k = p as usize;
+            }
+            for j in chain.drain(..) {
+                keep[j] = keep[k];
+                if keep[j] == Some(false) && !v.is_deleted(j as u32) {
+                    v.flags[j] |= FLAG_DELETED;
+                    v.live -= 1;
+                }
+            }
+        }
+    }
+    log::info!("{}: v4 旧世代・重複 {} 件を除去", v.meta.display_root, before - v.live);
+    before != v.live
+}
+
 fn load_legacy(mut r: impl Read, meta: VolumeMeta, live: usize) -> Result<VolumeIndex> {
     let count = u32::from_le_bytes(number(&mut r)?);
     let mut v = VolumeIndex { meta, live, resolved: true, ..Default::default() };
     let (mut lower, mut original) = (Vec::new(), Vec::new());
+    let mut offsets: Vec<u32> = Vec::new();
     for _ in 0..count {
         let id = u32::from_le_bytes(number(&mut r)?);
         let raw = u64::from_le_bytes(number(&mut r)?) as usize;
@@ -233,7 +330,7 @@ fn load_legacy(mut r: impl Read, meta: VolumeMeta, live: usize) -> Result<Volume
         match id {
             x if x == Sec::Arena as u32 => lower = data,
             x if x == Sec::OrigArena as u32 => original = data,
-            x if x == Sec::NameOff as u32 => v.name_off = values(&data)?,
+            x if x == Sec::NameOff as u32 => offsets = values(&data)?,
             x if x == Sec::NameLen as u32 => v.name_len = column(&data)?,
             x if x == Sec::Parent as u32 => v.parent = column(&data)?,
             x if x == Sec::Flags as u32 => v.flags = column(&data)?,
@@ -244,7 +341,7 @@ fn load_legacy(mut r: impl Read, meta: VolumeMeta, live: usize) -> Result<Volume
             x if x == Sec::Mtime as u32 => v.mtime_s = column(&data)?,
             x if x == Sec::Ctime as u32 => v.ctime_s = column(&data)?,
             x if x == Sec::Recno as u32 => v.recno = column(&data)?,
-            x if x == Sec::ByRecno as u32 => v.by_recno = values(&data)?,
+            x if x == Sec::ByRecno as u32 => v.by_recno = column(&data)?,
             x if x == Sec::Seq as u32 => v.seq = column(&data)?,
             x if x == Sec::Atime as u32 => v.atime_s = column(&data)?,
             x if x == Sec::RefsIds as u32 => v.refs_ids = values(&data)?,
@@ -253,7 +350,7 @@ fn load_legacy(mut r: impl Read, meta: VolumeMeta, live: usize) -> Result<Volume
     }
     let n = v.len();
     let lengths = [
-        v.name_off.len(), v.name_len.len(), v.flags.len(), v.attrs.len(),
+        offsets.len(), v.name_len.len(), v.flags.len(), v.attrs.len(),
         v.orig_off.len(), v.orig_len.len(), v.size.len(), v.mtime_s.len(),
         v.ctime_s.len(), v.atime_s.len(), v.recno.len(), v.seq.len(),
     ];
@@ -262,9 +359,9 @@ fn load_legacy(mut r: impl Read, meta: VolumeMeta, live: usize) -> Result<Volume
     // Rebuild the arenas in row order: renames can leave gaps and old
     // original spellings need not be in entry order.
     let name = |offset: u32, len: u16| offset as usize..offset as usize + len as usize;
-    for i in 0..n {
+    for (i, offset) in offsets.into_iter().enumerate() {
         ensure!(v.flags[i] & FLAG_OVERFLOW == 0, "unsaved name");
-        let a = lower.get(name(v.name_off[i], v.name_len[i])).context("name offset")?;
+        let a = lower.get(name(offset, v.name_len[i])).context("name offset")?;
         let b = if v.orig_off[i] == NONE { &[][..] } else {
             original.get(name(v.orig_off[i], v.orig_len[i])).context("original offset")?
         };
@@ -272,17 +369,50 @@ fn load_legacy(mut r: impl Read, meta: VolumeMeta, live: usize) -> Result<Volume
             std::str::from_utf8(a)?;
             std::str::from_utf8(b)?;
         }
-        v.name_off[i] = v.arena.append(i, a);
+        v.name_off.push(i, v.arena.append(i, a));
         let off = v.orig_arena.append(i, b);
         if v.orig_off[i] != NONE { v.orig_off[i] = off; }
     }
     drop((lower, original));
-    if n != live {
+    let repaired = repair_legacy_links(&mut v);
+    if n != v.live {
         v.compact();
+        if repaired { v.recompute_dir_sizes(); }
     } else if !v.refs_ids.is_empty() {
         v.pack_refs();
     } else {
         v.rebuild_multi();
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volume::ATTR_DIRECTORY;
+
+    #[test]
+    fn legacy_import_preserves_links_and_resolves_duplicate_folders() {
+        let mut v = VolumeIndex::new(VolumeMeta::default());
+        v.by_recno = Column::filled(128, NONE);
+        v.by_recno[5] = 0;
+        let dir = v.push_raw("dir", 0, ATTR_DIRECTORY, 0, 0, 0, 20);
+        let copy = v.push_raw("dir", 0, ATTR_DIRECTORY, 0, 0, 0, 20);
+        v.push_raw("file", dir, 0, 0, 0, 0, 21);
+        v.push_raw("file", copy, 0, 0, 0, 0, 21);
+        v.push_raw("other", dir, 0, 0, 0, 0, 21);
+        v.push_raw("file", 0, 0, 0, 0, 0, 21);
+        let gone = v.push_raw("old", 0, ATTR_DIRECTORY, 0, 0, 0, 22 | (65535 << 48));
+        v.push_raw("orphan", gone, 0, 0, 0, 0, 23);
+        v.push_raw("new", 0, 0, 0, 0, 0, 22 | (1 << 48));
+        assert!(repair_legacy_links(&mut v));
+        v.compact();
+        assert_eq!(v.len(), 6);
+        assert_eq!(v.entries_by_recno(21), [2, 3, 4]);
+        assert_eq!(v.parent[2], 1);
+        assert_eq!(v.parent[3], 1);
+        assert_eq!(v.parent[4], 0);
+        assert_eq!(v.name(5), "new");
+        assert!(!repair_legacy_links(&mut v));
+    }
 }

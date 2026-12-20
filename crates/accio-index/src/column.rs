@@ -84,6 +84,30 @@ impl<T: Pod + Default + Send + Sync> Column<T> {
         self.len += 1;
     }
 
+    pub fn filled(n: usize, value: T) -> Self {
+        let mut out = Self::default();
+        out.grow(n, value);
+        out
+    }
+
+    pub fn grow(&mut self, n: usize, value: T) {
+        while self.len < n {
+            if self.len.is_multiple_of(ROWS) {
+                self.pages.push(Page::new(self.len, Vec::with_capacity(ROWS)));
+            }
+            let page = self.pages.last_mut().unwrap();
+            let take = (n - self.len).min(ROWS - page.len);
+            let len = page.len + take;
+            page.write().resize(len, value);
+            page.len = len;
+            self.len += take;
+        }
+    }
+
+    pub fn get_mut(&mut self, at: usize) -> Option<&mut T> {
+        (at < self.len).then(|| &mut self[at])
+    }
+
     pub fn get(&self, at: usize) -> Option<&T> {
         (at < self.len).then(|| &self[at])
     }
@@ -178,6 +202,47 @@ impl<T: Pod + Default + PartialEq + Send + Sync> PartialEq for Column<T> {
     }
 }
 
+/// Lowercase names are dense and in row order. Offsets are just a
+/// per-page prefix sum of the lengths, not a second persistent column.
+#[derive(Default)]
+pub struct Offsets(Vec<OnceLock<Vec<u32>>>);
+
+impl Offsets {
+    pub(crate) fn cold(rows: usize) -> Self {
+        Self((0..rows.div_ceil(ROWS)).map(|_| OnceLock::new()).collect())
+    }
+
+    pub(crate) fn push(&mut self, row: usize, offset: u32) {
+        if row.is_multiple_of(ROWS) {
+            self.0.push(OnceLock::new());
+        }
+        if let Some(v) = self.0.last_mut().unwrap().get_mut() {
+            v.push(offset);
+        }
+    }
+
+    pub(crate) fn block(&self, row: usize, names: &Names, len: &Column<u16>) -> &[u32] {
+        let p = row / ROWS;
+        self.0[p].get_or_init(|| {
+            let mut off = names.0.pages[p].base as u32;
+            len.pages[p].read().iter().map(|&n| {
+                let start = off;
+                off += n as u32;
+                start
+            }).collect()
+        })
+    }
+
+    pub(crate) fn cool(&mut self) {
+        for p in &mut self.0 { p.take(); }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<OnceLock<Vec<u32>>>()
+            + self.0.iter().filter_map(|p| p.get()).map(|v| v.capacity() * 4).sum::<usize>()
+    }
+}
+
 #[derive(Default, Debug, PartialEq)]
 pub struct Names(pub(crate) Column<u8>);
 
@@ -201,6 +266,11 @@ impl Names {
     pub fn block(&self, row: usize) -> (usize, &[u8]) {
         let p = &self.0.pages[row / ROWS];
         (p.base, p.read())
+    }
+
+    #[inline]
+    pub(crate) fn row_block_at(&self, pos: usize) -> Option<usize> {
+        self.0.pages.partition_point(|p| p.base <= pos).checked_sub(1).map(|p| p * ROWS)
     }
 
     #[inline]

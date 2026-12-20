@@ -1,6 +1,6 @@
 //! 1 ボリューム分の索引本体。
 
-use crate::column::{Column, Names};
+use crate::column::{Column, Names, Offsets, ROWS};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type EntryId = u32;
@@ -45,7 +45,7 @@ pub struct VolumeIndex {
     // ---- 検索ホット列（起動時にまず読み込む）----
     /// 小文字化名の連続バッファ。エントリ順に追記される。
     pub arena: Names,
-    pub name_off: Vec<u32>,
+    pub name_off: Offsets,
     pub name_len: Column<u16>,
     pub parent: Column<EntryId>,
     pub flags: Column<u16>,
@@ -65,7 +65,7 @@ pub struct VolumeIndex {
     pub recno: Column<u32>,
     pub seq: Column<u16>,
     /// MFT レコード番号 → 先頭エントリ
-    pub by_recno: Vec<EntryId>,
+    pub by_recno: Column<EntryId>,
     /// One pending spelling per renamed row (row, lower, original).
     pub overflow: Vec<(EntryId, String, String)>,
     pub live: usize,
@@ -163,15 +163,20 @@ impl VolumeIndex {
         if self.flags[i] & FLAG_OVERFLOW != 0 {
             self.overflow[self.orig_off[i] as usize].1.as_bytes()
         } else {
-            self.arena.slice(i, self.name_off[i], self.name_len[i])
+            self.base_name(i as u32)
         }
+    }
+
+    #[inline]
+    pub fn offsets(&self, row: usize) -> &[u32] {
+        self.name_off.block(row, &self.arena, &self.name_len)
     }
 
     /// The base permutation never changes on a rename: exclude patched
     /// rows at query time and merge their new names with appended rows.
     pub fn base_name(&self, i: EntryId) -> &[u8] {
         let i = i as usize;
-        self.arena.slice(i, self.name_off[i], self.name_len[i])
+        self.arena.slice(i, self.offsets(i)[i % ROWS], self.name_len[i])
     }
 
     /// 表示用の原綴り名。
@@ -263,7 +268,7 @@ impl VolumeIndex {
         let recno = (frn & 0x0000_FFFF_FFFF_FFFF) as usize;
         // MFT が成長して by_recno の範囲を超えたら伸ばす（USN 追従で新しいレコード番号が来る）
         if recno >= self.by_recno.len() && !self.by_recno.is_empty() && recno < self.by_recno.len() + (1 << 24) {
-            self.by_recno.resize(recno + 1024, NONE);
+            self.by_recno.grow(recno + 1024, NONE);
         }
         if recno < self.by_recno.len() {
             if self.by_recno[recno] == NONE {
@@ -276,8 +281,8 @@ impl VolumeIndex {
     }
 
     pub(crate) fn push_name(&mut self, lower: &[u8], orig: &[u8]) {
-        let i = self.name_off.len();
-        self.name_off.push(self.arena.append(i, lower));
+        let i = self.name_len.len();
+        self.name_off.push(i, self.arena.append(i, lower));
         self.name_len.push(lower.len() as u16);
         let distinct = lower != orig;
         let off = self.orig_arena.append(i, if distinct { orig } else { &[] });
@@ -365,15 +370,14 @@ impl VolumeIndex {
     /// `name_off` は主アリーナについて単調増加（追記のみ）なので二分探索できる。
     #[inline]
     pub fn entry_at_arena_pos(&self, pos: u32, hit_len: u32) -> Option<EntryId> {
-        let i = self.name_off.partition_point(|&o| o <= pos);
-        if i == 0 {
-            return None;
-        }
-        let k = i - 1;
+        let row = self.arena.row_block_at(pos as usize)?;
+        let offsets = self.offsets(row);
+        let i = offsets.partition_point(|&o| o <= pos).checked_sub(1)?;
+        let k = row + i;
         if self.flags[k] & (FLAG_DELETED | FLAG_OVERFLOW) != 0 {
             return None;
         }
-        let end = self.name_off[k] + self.name_len[k] as u32;
+        let end = offsets[i] + self.name_len[k] as u32;
         if pos + hit_len <= end {
             Some(k as EntryId)
         } else {
@@ -439,7 +443,7 @@ impl VolumeIndex {
         }
         self.refs_ids = ids.to_saved();
         self.meta.mft_records = ids.len() as u64 + 1024;
-        self.by_recno = vec![NONE; self.meta.mft_records as usize];
+        self.by_recno = Column::filled(self.meta.mft_records as usize, NONE);
         for i in 0..self.len() {
             if let Some(slot) = self.by_recno.get_mut(self.recno[i] as usize) {
                 if *slot == NONE { *slot = i as u32; }
@@ -462,11 +466,10 @@ impl VolumeIndex {
         let mut out = Self {
             meta: self.meta.clone(),
             resolved: self.resolved,
-            by_recno: vec![NONE; self.by_recno.len()],
+            by_recno: Column::filled(self.by_recno.len(), NONE),
             refs_ids: self.refs_ids.clone(),
             ..Default::default()
         };
-        out.name_off.reserve_exact(next as usize);
         for (i, &id) in remap.iter().enumerate() {
             if id == NONE { continue; }
             let parent = remap.get(self.parent[i] as usize).copied().unwrap_or(NONE);
@@ -513,6 +516,7 @@ impl VolumeIndex {
         self.atime_s.freeze();
         self.recno.freeze();
         self.seq.freeze();
+        self.by_recno.freeze();
     }
 
     /// Dirty pages without an encoded copy stay resident until the next freeze.
@@ -531,6 +535,8 @@ impl VolumeIndex {
         self.atime_s.cool();
         self.recno.cool();
         self.seq.cool();
+        self.by_recno.cool();
+        self.name_off.cool();
     }
 
     /// 名前順の順列を計算する（並列ソート）。読み取りロック下で呼べるよう &self で計算して返す。
@@ -547,7 +553,7 @@ impl VolumeIndex {
             + self.attrs.heap_bytes() + self.orig_off.heap_bytes() + self.orig_len.heap_bytes()
             + self.size.heap_bytes() + self.mtime_s.heap_bytes() + self.ctime_s.heap_bytes()
             + self.atime_s.heap_bytes() + self.recno.heap_bytes() + self.seq.heap_bytes()
-            + (self.name_off.capacity() + self.by_recno.capacity() + self.order_name.capacity()) * 4
+            + self.name_off.heap_bytes() + self.by_recno.heap_bytes() + self.order_name.capacity() * 4
             + self.refs_ids.capacity() * 8
             + self.overflow.capacity() * size_of::<(EntryId, String, String)>()
             + self.overflow.iter().map(|(_, a, b)| a.capacity() + b.capacity()).sum::<usize>()

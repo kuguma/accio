@@ -217,7 +217,7 @@ fn scan_substring(v: &VolumeIndex, needle: &[u8], cancel: Cancel, check: impl Fn
         let a = c * CHUNK;
         let b = (a + CHUNK).min(n);
         let (start, names) = v.arena.block(a);
-        let offs = &v.name_off[a..b];
+        let offs = v.offsets(a);
         let mut local = vec![0u64; (b - a).div_ceil(64) + 1];
         for pos in finder.find_iter(names) {
             let gp = (start + pos) as u32;
@@ -230,7 +230,7 @@ fn scan_substring(v: &VolumeIndex, needle: &[u8], cancel: Cancel, check: impl Fn
             if v.flags[e] & (FLAG_DELETED | accio_index::volume::FLAG_OVERFLOW) != 0 {
                 continue;
             }
-            let o = v.name_off[e];
+            let o = offs[k - 1];
             if gp + nl <= o + v.name_len[e] as u32 && check(e, (gp - o) as usize) {
                 local[(e - a) >> 6] |= 1u64 << (e & 63);
             }
