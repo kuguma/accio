@@ -27,7 +27,10 @@
 
 ## 昇格なしで検証できる道具
 
-- `cargo run --release -p accio-query --example query_store -- %LOCALAPPDATA%\accio "<query>"`: 保存済み索引に対する検索と各列のメモリ内訳。
+- `cargo run --release -p accio-query --example query_store -- %LOCALAPPDATA%\accio "<query>"`: 保存済み索引に対する検索と索引のヒープ使用量の概算。
+- `cargo run --release -p accio-index --example repack -- <コピー元> <新規ディレクトリ>`: 実機索引のコピーを別ディレクトリへ変換し、再読込とサイズを検査する。読み取り専用のまま旧形式と新形式の起動を比較できる。
+- `cargo run --release -p accio-index --example churn -- <変換後のファイル.accio> <新規ディレクトリ> 32`: 作成・改名・削除を繰り返し、再配置・保存・再読込後に行数、索引ヒープ概算、保存サイズが安定するか調べる。
+- `python scripts/resident_probe.py --cache <変換後のディレクトリ> --output target/resident.json --bench-search --broad --bursts 3`: 1 文字検索を含めて検索・待機を 3 回繰り返す。別インスタンスで起動・待機・検索直後・再待機の private bytes と working set、検索の初回と反復時間を記録する。開発用データや計測ログには個人情報が含まれ得るため公開しない。
 - `ACCIO_NO_ELEVATE=1`: 読み取り専用で GUI を起動（保存済み索引のみ、更新なし）。`-s <query>` `-sort size-descending` `-instance <name>` `-startup` を併用できる。
 - `ACCIO_DATA_DIR=<dir>`: 設定・索引・ログの置き場所を切り替える（`folders=` だけ書いた ini を置けばフォルダ索引だけで起動できる）。
 - Everything 公式の `es.exe` に `-instance <name>` を付けると IPC 経由で検索・列・ソート・EFU 出力が確認できる。

@@ -211,7 +211,11 @@ def main():
                     report["after_search"] = usage(handle)
                     time.sleep(13)
                     report["after_cooling"] = usage(handle)
-                    report["bursts"].append({"search": report["after_search"], "idle": report["after_cooling"]})
+                    report["bursts"].append({
+                        "queries": report["queries"],
+                        "search": report["after_search"],
+                        "idle": report["after_cooling"],
+                    })
             if args.visible:
                 main_window = next(hwnd for hwnd, cls, _, _ in windows(proc.pid) if cls == "Window Class")
                 u.PostMessageW(main_window, 0x10, 0, 0)
