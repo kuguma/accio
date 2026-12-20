@@ -10,6 +10,7 @@
 //! - ディレクトリの `size` は配下の合計（USN 適用時も維持）。
 
 pub mod builder;
+pub mod column;
 pub mod filelist;
 pub mod folder;
 pub mod store;
@@ -39,8 +40,8 @@ impl Index {
     }
     /// 現時点の検索対象（Arc のクローン）。ファイルリストが開いていればそれ。
     ///
-    /// ロックの方針: 書き込み（USN 反映、構築）はミリ秒単位に保ち、長い読み取り（保存）は列を複製して
-    /// ロック外で行う。UI は try_read（取れなければ前フレームの行を描く）、検索・IPC は read で待つ。
+    /// ロックの方針: 書き込み（USN 反映、構築）はミリ秒単位に保ち、長い読み取り（保存）は
+    /// 検索と共有できる読み取りロックで進める。UI は try_read（取れなければ前フレームの行を描く）、検索・IPC は read で待つ。
     /// `read_recursive` は書き込みを飢えさせる（UI の毎フレームの読みで書き込みが数秒待った）ので使わない。
     pub fn snapshot(&self) -> Vec<SharedVolume> {
         if let Some(o) = self.overlay.read().as_ref() {

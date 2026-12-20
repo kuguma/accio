@@ -66,7 +66,7 @@ pub struct Request {
 type DupeCacheEntry = ((u64, parser::DupeKey), std::sync::Arc<Vec<u64>>);
 static DUPE_CACHE: parking_lot::Mutex<Vec<DupeCacheEntry>> = parking_lot::Mutex::new(Vec::new());
 
-/// 並べ替え用の順位表（ボリュームごと）。鍵は (ボリュームの Arc アドレス, 版)。
+/// 並べ替え用の順位表（ボリュームごと）。鍵は (ボリュームの配置 ID, 版)。
 /// - 名前順位: `order_name` の逆順列。`order_covers` 以降（追記分）は u32::MAX で、名前比較に落とす
 /// - パス順位: フォルダ木を名前順で先行順走査した番号。フォルダ構造が変わった（dir_epoch）ときだけ作り直す
 type RankCacheEntry = (usize, u64, std::sync::Arc<Vec<u32>>);
@@ -144,11 +144,27 @@ fn dir_rank(g: &accio_index::VolumeIndex, key: usize) -> std::sync::Arc<Vec<u32>
     })
 }
 
-/// 全ボリューム横断の名前順（(ボリューム番号 << 32 | エントリ) の列）。鍵は各ボリュームの (Arc アドレス, 順列の版)。
+/// 全ボリューム横断の名前順（(ボリューム番号 << 32 | エントリ) の列）。鍵は各ボリュームの (配置 ID, 順列の版)。
 type GlobalOrderKey = Vec<(usize, u64)>;
 static GLOBAL_NAME_ORDER: parking_lot::Mutex<Option<(GlobalOrderKey, std::sync::Arc<Vec<u64>>)>> = parking_lot::Mutex::new(None);
 static ACTIVE_SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static WARMUP_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static LAST_SEARCH: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+
+/// Drop derived orders only between search bursts, never mid-query.
+pub fn idle() -> bool {
+    if ACTIVE_SEARCHES.load(std::sync::atomic::Ordering::SeqCst) != 0
+        || LAST_SEARCH.lock().is_some_and(|t| t.elapsed().as_secs() < 8)
+    {
+        return false;
+    }
+    NAME_RANK_CACHE.lock().clear();
+    DIR_RANK_CACHE.lock().clear();
+    DUPE_CACHE.lock().clear();
+    GLOBAL_NAME_ORDER.lock().take();
+    true
+}
 
 struct ActiveSearch;
 impl ActiveSearch {
@@ -178,57 +194,52 @@ fn global_name_order(keys: &[(usize, u64)], vols: &[&accio_index::VolumeIndex], 
     let contains = |vi: usize, id: u32| filter.is_none_or(|bits| {
         bits[vi].as_ref().is_some_and(|b| (id as usize) < b.len && b.get(id as usize))
     });
-    let seek = |vi: usize, from: usize| -> Option<Option<usize>> {
-        for (pos, &id) in vols[vi].order_name.iter().enumerate().skip(from) {
-            if pos.is_multiple_of(4096) && cancel() { return None; }
-            if contains(vi, id) { return Some(Some(pos)); }
-        }
-        Some(None)
-    };
-    let mut merged: Vec<u64> = Vec::with_capacity(total);
-    let nonempty: Vec<usize> = (0..vols.len()).filter(|&vi| !vols[vi].order_name.is_empty()).collect();
-    if nonempty.len() == 1 {
-        let vi = nonempty[0];
-        for chunk in vols[vi].order_name.chunks(4096) {
-            if cancel() { return None; }
-            merged.extend(chunk.iter().filter(|&&e| contains(vi, e)).map(|&e| ((vi as u64) << 32) | e as u64));
-        }
-    } else {
-        struct Head<'a> {
-            name: &'a [u8],
-            vi: usize,
-            pos: usize,
-        }
-        impl PartialEq for Head<'_> {
-            fn eq(&self, o: &Self) -> bool {
-                self.name == o.name && self.vi == o.vi
+    // Split at actual names, not row numbers: each worker merges a disjoint
+    // interval of the same lexicographic order across every volume. Equal
+    // names stay together. This avoids a multi-second single-threaded merge
+    // after the idle cache has been released.
+    let stride = (total / (rayon::current_num_threads() * 4)).max(32_768);
+    let mut splitters = Vec::new();
+    for g in vols {
+        if cancel() { return None; }
+        splitters.extend(g.order_name.iter().skip(stride).step_by(stride).map(|&id| g.base_name(id)));
+    }
+    splitters.sort_unstable();
+    splitters.dedup();
+    let mut edges = vec![vec![0; vols.len()]];
+    for pivot in splitters {
+        if cancel() { return None; }
+        edges.push(vols.iter().map(|g| g.order_name.partition_point(|&e| g.base_name(e) < pivot)).collect());
+    }
+    edges.push(vols.iter().map(|g| g.order_name.len()).collect());
+    let parts: Option<Vec<_>> = edges.par_windows(2).map(|range| {
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut pos = range[0].clone();
+        let mut part = Vec::new();
+        let mut advance = |vi: usize| -> Option<_> {
+            while pos[vi] < range[1][vi] {
+                if pos[vi].is_multiple_of(4096) && cancel() { return None; }
+                let id = vols[vi].order_name[pos[vi]];
+                pos[vi] += 1;
+                if contains(vi, id) {
+                    return Some(Some(std::cmp::Reverse((vols[vi].base_name(id), vi, id))));
+                }
             }
+            Some(None)
+        };
+        for vi in 0..vols.len() {
+            if let Some(head) = advance(vi)? { heap.push(head); }
         }
-        impl Eq for Head<'_> {}
-        impl PartialOrd for Head<'_> {
-            fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(o))
-            }
+        while let Some(std::cmp::Reverse((_, vi, id))) = heap.pop() {
+            part.push(((vi as u64) << 32) | id as u64);
+            if let Some(head) = advance(vi)? { heap.push(head); }
         }
-        impl Ord for Head<'_> {
-            fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-                // BinaryHeap は最大ヒープなので逆順にして最小を取り出す
-                o.name.cmp(self.name).then_with(|| o.vi.cmp(&self.vi))
-            }
-        }
-        let mut heap = std::collections::BinaryHeap::with_capacity(nonempty.len());
-        for &vi in &nonempty {
-            if let Some(pos) = seek(vi, 0)? {
-                heap.push(Head { name: vols[vi].lower_name(vols[vi].order_name[pos]), vi, pos });
-            }
-        }
-        while let Some(Head { vi, pos, .. }) = heap.pop() {
-            if merged.len().is_multiple_of(4096) && cancel() { return None; }
-            merged.push(((vi as u64) << 32) | vols[vi].order_name[pos] as u64);
-            if let Some(next) = seek(vi, pos + 1)? {
-                heap.push(Head { name: vols[vi].lower_name(vols[vi].order_name[next]), vi, pos: next });
-            }
-        }
+        Some(part)
+    }).collect();
+    let mut merged = Vec::with_capacity(total);
+    for part in parts? {
+        if cancel() { return None; }
+        merged.extend(part);
     }
     log::debug!("名前順のマージ {} 件 (filtered={}) {:.2}s", merged.len(), filter.is_some(), t.elapsed().as_secs_f64());
     if cancel() { return None; }
@@ -253,8 +264,10 @@ pub struct Hit {
     pub id: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Response {
+    /// Row IDs belong to these volumes, not to a subsequent index snapshot.
+    pub volumes: Vec<SharedVolume>,
     pub hits: Vec<Hit>,
     pub total: usize,
     pub files: usize,
@@ -292,13 +305,12 @@ pub fn highlight_needles(query: &str) -> Vec<String> {
 
 
 pub fn search(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel) -> Option<Response> {
-    let _active = ActiveSearch::new();
-    search_impl(volumes, req, cancel, false)
+    search_impl(volumes, req, cancel)
 }
 
 /// 最新の入力を優先し、冷えた名前順キャッシュではヒットだけをマージする。
 pub fn search_incremental(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel) -> Option<Response> {
-    search_impl(volumes, req, cancel, true)
+    search_impl(volumes, req, cancel)
 }
 
 /// 結果の公開後、入力が途切れている間に全体の名前順を準備する。索引のロックは待たない。
@@ -311,15 +323,17 @@ pub fn prepare_name_order(volumes: &[SharedVolume], cancel: eval::Cancel) -> Opt
     let guards: Option<Vec<_>> = volumes.iter().map(|v| v.try_read()).collect();
     let guards = guards?;
     if guards.iter().any(|g| g.order_name.is_empty()) { return None; }
-    let keys: Vec<_> = volumes.iter().zip(&guards)
-        .map(|(v, g)| (std::sync::Arc::as_ptr(v) as usize, ((g.order_name.len() as u64) << 32) | g.order_covers as u64)).collect();
+    let keys: Vec<_> = guards.iter()
+        .map(|g| (g.layout.0 as usize, ((g.order_name.len() as u64) << 32) | g.order_covers as u64)).collect();
     let refs: Vec<_> = guards.iter().map(|g| &**g).collect();
     // Foreground API searches interrupt preparation instead of building the same order twice.
     global_name_order(&keys, &refs, None, &interrupted)?;
     Some(())
 }
 
-fn search_impl(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel, incremental: bool) -> Option<Response> {
+fn search_impl(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel) -> Option<Response> {
+    let _active = ActiveSearch::new();
+    *LAST_SEARCH.lock() = Some(Instant::now());
     let t0 = Instant::now();
     if cancel() { return None; }
     let prefix = search_prefix();
@@ -411,16 +425,15 @@ fn search_impl(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel, in
             SortKey::Name if hits.len() > 200_000 && guards.iter().all(|g| !g.order_name.is_empty()) => {
                 // 全ボリューム横断の名前順（各ボリュームの順列のマージ）はキャッシュし、ヒット集合で絞るだけにする。
                 // マージ自体は 1960 万件で約 4 秒かかるので検索ごとにはやらない（順列が変わったときだけ）
-                let keys: Vec<(usize, u64)> = volumes
+                let keys: Vec<(usize, u64)> = guards
                     .iter()
-                    .zip(&guards)
-                    .map(|(v, g)| (std::sync::Arc::as_ptr(v) as usize, ((g.order_name.len() as u64) << 32) | g.order_covers as u64))
+                    .map(|g| (g.layout.0 as usize, ((g.order_name.len() as u64) << 32) | g.order_covers as u64))
                     .collect();
                 let refs: Vec<&accio_index::VolumeIndex> = guards.iter().map(|g| &**g).collect();
                 // 冷えたキャッシュで少数のヒットのために全索引をマージしない。
                 // ヒットが過半数なら全体順を作って以後の検索で共有する。
                 let order_len: usize = guards.iter().map(|g| g.order_name.len()).sum();
-                let filter = (incremental && total < order_len / 2).then_some(per_vol.as_slice());
+                let filter = (total < order_len / 2).then_some(per_vol.as_slice());
                 let global = global_name_order(&keys, &refs, filter, cancel)?;
                 let mut out: Vec<Hit> = Vec::with_capacity(total);
                 for (count, &packed) in global.iter().enumerate() {
@@ -428,7 +441,8 @@ fn search_impl(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel, in
                     let vi = (packed >> 32) as usize;
                     let id = packed as u32;
                     if let Some(Some(b)) = per_vol.get(vi) {
-                        if (id as usize) < b.len && b.get(id as usize) {
+                        if (id as usize) < b.len && b.get(id as usize)
+                            && (guards[vi].overflow.is_empty() || guards[vi].flags[id as usize] & accio_index::volume::FLAG_OVERFLOW == 0) {
                             out.push(Hit { vol: vi as u16, id });
                         }
                     }
@@ -437,6 +451,11 @@ fn search_impl(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel, in
                 let mut tail: Vec<Hit> = Vec::new();
                 for (vi, g) in guards.iter().enumerate() {
                     if let Some(b) = per_vol[vi].as_ref() {
+                        for &(id, _, _) in &g.overflow {
+                            if (id as usize) < g.order_covers && b.get(id as usize) {
+                                tail.push(Hit { vol: vi as u16, id });
+                            }
+                        }
                         for i in g.order_covers..g.len() {
                             if i.is_multiple_of(4096) && cancel() { return None; }
                             if b.get(i) {
@@ -470,7 +489,7 @@ fn search_impl(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel, in
             }),
             SortKey::Size | SortKey::DateModified | SortKey::DateCreated | SortKey::DateAccessed | SortKey::Extension | SortKey::Path => {
                 // 主キーを整数にし、同値は名前順位（順列の逆写像）で決める。順位が無い追記分だけ名前を比較する
-                let keys: Vec<usize> = volumes.iter().map(|v| std::sync::Arc::as_ptr(v) as usize).collect();
+                let keys: Vec<usize> = guards.iter().map(|g| g.layout.0 as usize).collect();
                 let nr: Vec<std::sync::Arc<Vec<u32>>> = guards.iter().zip(&keys).map(|(g, k)| name_rank(g, *k)).collect();
                 let dr: Vec<std::sync::Arc<Vec<u32>>> = if req.sort.key == SortKey::Path {
                     guards.par_iter().zip(&keys).map(|(g, k)| dir_rank(g, *k)).collect()
@@ -497,19 +516,22 @@ fn search_impl(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel, in
                             (h.vol as u64) << 32 | r
                         }
                     };
-                    (primary, h.vol, nr[h.vol as usize].get(i).copied().unwrap_or(u32::MAX))
+                    let rank = if g.overflow.is_empty() { nr[h.vol as usize].get(i).copied().unwrap_or(u32::MAX) } else { u32::MAX };
+                    (primary, h.vol, rank)
                 };
                 let mut keyed: Vec<((u64, u16, u32), Hit)> = hits.par_iter().map(|h| (key_of(h), *h)).collect();
                 let is_ext = req.sort.key == SortKey::Extension;
                 keyed.par_sort_unstable_by(|a, b| {
-                    let o = a.0.cmp(&b.0).then_with(|| {
+                    let o = (a.0.0, a.0.1).cmp(&(b.0.0, b.0.1)).then_with(|| {
                         let (ga, gb) = (&guards[a.1.vol as usize], &guards[b.1.vol as usize]);
                         let mut o = std::cmp::Ordering::Equal;
                         if is_ext && a.0 .0 == b.0 .0 {
                             o = ga.ext(a.1.id).cmp(gb.ext(b.1.id));
                         }
-                        if o == std::cmp::Ordering::Equal && a.0 .2 == u32::MAX {
-                            o = ga.lower_name(a.1.id).cmp(gb.lower_name(b.1.id));
+                        if o == std::cmp::Ordering::Equal {
+                            o = if a.0.2 == u32::MAX || b.0.2 == u32::MAX {
+                                ga.lower_name(a.1.id).cmp(gb.lower_name(b.1.id))
+                            } else { a.0.2.cmp(&b.0.2) };
                         }
                         o
                     });
@@ -535,6 +557,7 @@ fn search_impl(volumes: &[SharedVolume], req: &Request, cancel: eval::Cancel, in
         hits.truncate(l);
     }
     Some(Response {
+        volumes: volumes.to_vec(),
         hits,
         total,
         files,

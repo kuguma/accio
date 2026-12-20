@@ -12,5 +12,7 @@ parking_lot.workspace = true
 anyhow.workspace = true
 log.workspace = true
 zstd.workspace = true
+bytemuck = "1"
+crc32fast = "1"
 
 [dev-dependencies]

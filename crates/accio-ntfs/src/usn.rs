@@ -208,8 +208,8 @@ impl UsnJournal {
     /// `start` 以降のレコードを非ブロッキングで読む。戻り値は (次に読む USN, イベント列)。
     /// Err(ERROR_JOURNAL_ENTRY_DELETED) はジャーナルのラップ（= 全再スキャンが必要）。
     pub fn read(&self, journal_id: u64, start: i64, buf: &mut Vec<u8>) -> std::result::Result<(i64, Vec<UsnEvent>), u32> {
-        if buf.len() < 1 << 20 {
-            buf.resize(1 << 20, 0);
+        if buf.len() < 256 << 10 {
+            buf.resize(256 << 10, 0);
         }
         // READ_USN_JOURNAL_DATA_V1（V0 と同じ並びの後ろに MinMajorVersion / MaxMajorVersion）
         let mut input = [0u8; 48];
@@ -229,6 +229,9 @@ impl UsnJournal {
         let mut events = Vec::new();
         // V3（128bit ID）は下位 64bit を FRN として扱う（NTFS の 128bit ID は下位 64bit が FRN）
         crate::enumerate::parse_usn_records(&buf[8..n], |r, usn, reason| {
+            // The consumer applies only closed records. In particular, do
+            // not allocate synthetic IDs for unconsumed ReFS notifications.
+            if reason & reason::CLOSE == 0 { return; }
             let (frn, parent_frn) = match &self.refs {
                 Some(a) => a.translate(r.id, r.parent),
                 None => (r.id as u64, r.parent as u64),
