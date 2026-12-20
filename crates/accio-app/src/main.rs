@@ -13,6 +13,7 @@ mod http;
 mod ipc;
 mod ipc3;
 mod preview;
+mod rolling_log;
 mod searcher;
 mod settings;
 mod shell;
@@ -247,11 +248,8 @@ fn main() -> eframe::Result<()> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).ok();
     let log_path = dir.join("accio.log");
-    let log_file = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).ok();
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    if let Some(f) = log_file {
-        builder.target(env_logger::Target::Pipe(Box::new(f)));
-    }
+    builder.target(env_logger::Target::Pipe(Box::new(rolling_log::RollingLog(log_path))));
     builder.init();
     background::configure_search_pool();
     // panic は場所とバックトレースをログに残す。背景スレッドの panic でプロセスを落とさない（unwind）

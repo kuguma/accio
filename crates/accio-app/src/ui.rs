@@ -362,6 +362,7 @@ pub struct App {
     selected: Option<Hit>,
     selected_row: Option<usize>,
     seen_result: Option<Arc<Response>>,
+    detached_sources: Vec<WeakVolume>,
     scroll_to: Option<usize>,
     search_id: egui::Id,
     columns: Vec<Col>,
@@ -448,7 +449,7 @@ pub struct App {
     thumbs: crate::preview::Thumbs,
     /// パス → テクスチャ（None は画像でない/読めない）
     thumb_cache: std::collections::HashMap<String, Option<egui::TextureHandle>>,
-    thumb_pending: std::collections::HashSet<String>,
+    cached_thumb_size: u32,
     /// 検証用スクリプト（ACCIO_UI_SCRIPT）: egui のイベントを注入して UI の振る舞いを確かめる
     ui_script: Vec<String>,
     ui_script_wait: u32,
@@ -469,6 +470,8 @@ pub struct App {
     float_content_h: f32,
 }
 
+type WeakVolume = std::sync::Weak<parking_lot::RwLock<accio_index::VolumeIndex>>;
+
 /// タブごとに保持する検索状態。
 #[derive(Clone, Default)]
 struct TabState {
@@ -479,7 +482,7 @@ struct TabState {
     du: bool,
     du_path: Option<String>,
     selected: Option<Hit>,
-    selected_volume: Option<std::sync::Weak<parking_lot::RwLock<accio_index::VolumeIndex>>>,
+    sources: Vec<WeakVolume>,
 }
 
 /// 複数選択の一括リネーム（Everything の「Advanced Rename」相当の最小版）。
@@ -889,7 +892,7 @@ impl App {
             thumb_size,
             thumbs: crate::preview::Thumbs::new(repaint.clone()),
             thumb_cache: Default::default(),
-            thumb_pending: Default::default(),
+            cached_thumb_size: 0,
             ui_script: std::env::var("ACCIO_UI_SCRIPT").ok().map(|s| s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default(),
             ui_script_wait: 30,
             ui_script_until: None,
@@ -909,6 +912,7 @@ impl App {
             selected: None,
             selected_row: None,
             seen_result: None,
+            detached_sources: Vec::new(),
             scroll_to: None,
             search_id: egui::Id::new("search_box"),
         }
@@ -1011,6 +1015,13 @@ impl App {
     }
 
     /// 結果が差し替わったら選択行を引き直す。
+    fn selection_sources(&self) -> Vec<WeakVolume> {
+        match &self.seen_result {
+            Some(res) => res.volumes.iter().map(Arc::downgrade).collect(),
+            None => self.detached_sources.clone(),
+        }
+    }
+
     fn sync_selection(&mut self, res: &Option<Arc<Response>>) {
         let same = match (&self.seen_result, res) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -1019,6 +1030,18 @@ impl App {
         };
         if same {
             return;
+        }
+        // A suspended tab or hidden window must not pin an old index. Only
+        // restore its selection against the actual newly published result.
+        if let (None, Some(new)) = (&self.seen_result, res) {
+            let sources = std::mem::take(&mut self.detached_sources);
+            let same_layout = |hit: &Hit| {
+                let vi = hit.vol as usize;
+                sources.get(vi).zip(new.volumes.get(vi))
+                    .is_some_and(|(old, current)| old.ptr_eq(&Arc::downgrade(current)))
+            };
+            self.selected = self.selected.filter(same_layout);
+            self.multi.retain(same_layout);
         }
         // An entry number can be reused by a different layout. Rebind
         // selections by file identity before interpreting them in new rows.
@@ -1122,7 +1145,7 @@ impl App {
             du: self.mode == Mode::DiskUsage,
             du_path: self.du_path.clone(),
             selected: self.selected,
-            selected_volume: self.selected.and_then(|h| self.seen_result.as_ref()?.volumes.get(h.vol as usize).map(Arc::downgrade)),
+            sources: self.selection_sources(),
         }
     }
 
@@ -1133,10 +1156,8 @@ impl App {
         self.filter = t.filter;
         self.mode = if t.du { Mode::DiskUsage } else { Mode::Search };
         self.du_path = t.du_path.clone();
-        self.selected = t.selected.filter(|h| {
-            let Some(saved) = t.selected_volume.as_ref().and_then(|v| v.upgrade()) else { return false };
-            self.engine.index.snapshot().get(h.vol as usize).is_some_and(|v| Arc::ptr_eq(v, &saved))
-        });
+        self.selected = t.selected;
+        self.detached_sources = t.sources.clone();
         self.selected_row = None;
         self.multi.clear();
         self.row_cache.clear();
@@ -1536,15 +1557,18 @@ impl App {
         self.searcher.cancel();
         self.searcher.result.store(None);
         self.last_submitted = None;
-        self.seen_result = None;
+        if self.seen_result.is_some() {
+            self.detached_sources = self.selection_sources();
+            self.seen_result = None;
+        }
         self.run_info_cache = None;
         self.runcount_sorted = None;
-        self.selected = None;
         self.selected_row = None;
-        self.multi = Vec::new();
+        self.multi.shrink_to_fit();
         self.renaming = None;
         self.row_cache = Default::default();
         self.thumb_cache = Default::default();
+        self.thumbs.visible(Vec::new(), 0);
         self.preview_tex = None;
         self.preview_for = None;
         self.previewer.clear();
@@ -3005,8 +3029,13 @@ impl eframe::App for App {
         let mut header_sort: Option<SortKey> = None;
         let mut toggle_col: Option<Col> = None;
         // サムネイルの完成分を取り込む
-        for (path, r) in self.thumbs.take() {
-            self.thumb_pending.remove(&path);
+        let thumb_size = if self.pinned { self.thumb_size } else { 0 };
+        if self.cached_thumb_size != thumb_size {
+            self.thumb_cache.clear();
+            self.cached_thumb_size = thumb_size;
+        }
+        for ((path, size), r) in self.thumbs.take() {
+            if size != thumb_size { continue; }
             let tex = r.map(|(size, rgba)| ctx.load_texture(format!("thumb:{path}"), egui::ColorImage::from_rgba_unmultiplied(size, &rgba), egui::TextureOptions::LINEAR));
             self.thumb_cache.insert(path, tex);
         }
@@ -3015,6 +3044,7 @@ impl eframe::App for App {
         }
         let mut thumb_clicked: Option<(usize, (bool, bool))> = None;
         let mut thumb_double: Option<usize> = None;
+        let mut requests = Vec::new();
         if self.pinned && self.thumb_size > 0 {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let Some(res) = result.clone() else {
@@ -3030,7 +3060,6 @@ impl eframe::App for App {
                 let size = self.thumb_size;
                 let selected_row = self.selected_row;
                 let multi = self.multi.clone();
-                let mut requests: Vec<String> = Vec::new();
                 egui::ScrollArea::vertical().show_rows(ui, cell_h, rows, |ui, range| {
                     for r in range {
                         ui.horizontal(|ui| {
@@ -3071,11 +3100,7 @@ impl eframe::App for App {
                                             drawn = true;
                                         }
                                         Some(None) => {}
-                                        None => {
-                                            if !self.thumb_pending.contains(&full) {
-                                                requests.push(full.clone());
-                                            }
-                                        }
+                                        None => requests.push(full.clone()),
                                     }
                                 }
                                 if !drawn {
@@ -3096,12 +3121,9 @@ impl eframe::App for App {
                         });
                     }
                 });
-                for p in requests {
-                    self.thumb_pending.insert(p.clone());
-                    self.thumbs.request(p, size);
-                }
             });
         }
+        self.thumbs.visible(requests, thumb_size);
         if self.pinned && self.thumb_size == 0 {
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(res) = result.clone() else {
