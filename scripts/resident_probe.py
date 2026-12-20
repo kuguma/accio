@@ -72,7 +72,7 @@ def thread_priorities(pid):
     return out
 
 
-def bench_search(instance="resident-probe"):
+def bench_search(instance="resident-probe", broad=False):
     import ipc3_client as ipc
     ipc.kernel32.CreateFileW.restype = w.HANDLE
     ipc.kernel32.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
@@ -82,7 +82,10 @@ def bench_search(instance="resident-probe"):
     handle, _ = ipc.connect(instance)
     results = {}
     try:
-        for query in ["report", "windows update", "ext:pdf", "*.dll", r"regex:^lib.*\.a$"]:
+        queries = ["report", "windows update", "ext:pdf", "*.dll", r"regex:^lib.*\.a$"]
+        if broad:
+            queries.insert(0, "r")
+        for query in queries:
             times = []
             for _ in range(6):
                 started = time.perf_counter()
@@ -90,7 +93,7 @@ def bench_search(instance="resident-probe"):
                 times.append((time.perf_counter() - started) * 1000)
                 if rc != 200:
                     raise RuntimeError(f"search {query!r}: {rc}")
-            results[query] = {"median_ms": statistics.median(times[1:]), "samples_ms": times[1:],
+            results[query] = {"first_ms": times[0], "median_ms": statistics.median(times[1:]), "samples_ms": times[1:],
                               "hits": result["folders"] + result["files"]}
     finally:
         ipc.kernel32.CloseHandle(handle)
@@ -116,6 +119,15 @@ def windows(pid):
     return out
 
 
+class Memory(c.Structure):
+    _fields_ = [("cb", w.DWORD), ("faults", w.DWORD)] + [(key, c.c_size_t) for key in (
+        "peak_ws", "working_set", "peak_paged", "paged", "peak_nonpaged", "nonpaged",
+        "pagefile", "peak_private", "private")]
+
+
+k.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, c.POINTER(Memory), w.DWORD]
+
+
 def usage(handle):
     ts = [w.FILETIME() for _ in range(4)]
     if not k.GetProcessTimes(handle, *(c.byref(t) for t in ts)):
@@ -124,7 +136,11 @@ def usage(handle):
     io = IoCounters()
     if not k.GetProcessIoCounters(handle, c.byref(io)):
         raise c.WinError(c.get_last_error())
-    return {"cpu_seconds": cpu, **{n: getattr(io, n) for n, _ in io._fields_}}
+    mem = Memory(cb=c.sizeof(Memory))
+    if not k.K32GetProcessMemoryInfo(handle, c.byref(mem), mem.cb):
+        raise c.WinError(c.get_last_error())
+    return {"cpu_seconds": cpu, **{n: getattr(io, n) for n, _ in io._fields_},
+            **{key: getattr(mem, key) for key in ("working_set", "private", "peak_ws", "peak_private")}}
 
 
 def main():
@@ -138,10 +154,14 @@ def main():
     p.add_argument("--visible", action="store_true")
     p.add_argument("--floating", action="store_true")
     p.add_argument("--bench-search", action="store_true")
+    p.add_argument("--broad", action="store_true", help="start each search burst with a single-letter query")
+    p.add_argument("--bursts", type=int, default=1, help="repeat searches and sample memory again after each idle period")
     p.add_argument("--screenshot", type=Path)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--commit")
     args = p.parse_args()
+    if args.bursts < 1:
+        p.error("--bursts must be positive")
     if args.elevated and not c.windll.shell32.IsUserAnAdmin():
         p.error("--live-usn requires an already elevated terminal")
     report = {"exe": str(args.exe.resolve()), "time": time.time(), "elevated": args.elevated,
@@ -166,7 +186,7 @@ def main():
             if not args.visible:
                 cmd.append("-startup")
             proc = subprocess.Popen(cmd, env=env)
-            handle = k.OpenProcess(0x1000, False, proc.pid)
+            handle = k.OpenProcess(0x1000 | 0x10, False, proc.pid)
             if not handle:
                 raise c.WinError(c.get_last_error())
             samples = []
@@ -182,9 +202,20 @@ def main():
             idle = [s for s in samples if s["seconds"] >= args.startup_seconds]
             report["idle"] = {key: idle[-1][key] - idle[0][key] for key in idle[0]}
             report["idle_threads"] = thread_priorities(proc.pid)
+            report["resident"] = usage(handle)
             if args.bench_search:
-                report["queries"] = bench_search()
-                report["search_threads"] = thread_priorities(proc.pid)
+                report["bursts"] = []
+                for _ in range(args.bursts):
+                    report["queries"] = bench_search(broad=args.broad)
+                    report["search_threads"] = thread_priorities(proc.pid)
+                    report["after_search"] = usage(handle)
+                    time.sleep(13)
+                    report["after_cooling"] = usage(handle)
+                    report["bursts"].append({
+                        "queries": report["queries"],
+                        "search": report["after_search"],
+                        "idle": report["after_cooling"],
+                    })
             if args.visible:
                 main_window = next(hwnd for hwnd, cls, _, _ in windows(proc.pid) if cls == "Window Class")
                 u.PostMessageW(main_window, 0x10, 0, 0)

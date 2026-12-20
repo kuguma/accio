@@ -104,10 +104,17 @@ pub fn recycle(paths: &[String]) -> Result<(), i32> {
 
 /// 拡張子ごとのシェル種別名（"テキスト ドキュメント" など）。結果はキャッシュする。
 pub fn type_name(ext: &str, is_dir: bool) -> String {
-    static CACHE: parking_lot::Mutex<Option<std::collections::HashMap<String, String>>> = parking_lot::Mutex::new(None);
+    // Direct-mapped cache. Generated extensions (temporary files, hashes)
+    // must not leave a key for every spelling ever observed.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    type Slot = Option<(String, String)>;
+    static CACHE: parking_lot::Mutex<[Slot; 4096]> = parking_lot::Mutex::new([const { None }; 4096]);
     let key = if is_dir { "\\dir".to_string() } else { ext.to_ascii_lowercase() };
-    if let Some(c) = CACHE.lock().as_ref() {
-        if let Some(v) = c.get(&key) {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let slot = hasher.finish() as usize % 4096;
+    if let Some((cached, v)) = &CACHE.lock()[slot] {
+        if cached == &key {
             return v.clone();
         }
     }
@@ -123,8 +130,7 @@ pub fn type_name(ext: &str, is_dir: bool) -> String {
     } else {
         String::new()
     };
-    let mut c = CACHE.lock();
-    c.get_or_insert_with(Default::default).insert(key, s.clone());
+    CACHE.lock()[slot] = Some((key, s.clone()));
     s
 }
 

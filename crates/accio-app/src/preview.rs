@@ -1,7 +1,7 @@
 //! プレビューペイン（Alt+P）。選択ファイルの画像またはテキスト先頭をワーカースレッドで読み、UI は結果を描くだけ。
 
 use arc_swap::ArcSwapOption;
-use std::sync::atomic::{AtomicU64, Ordering};
+use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 
 pub enum Content {
@@ -15,10 +15,13 @@ pub struct Loaded {
     pub content: Content,
 }
 
+type PreviewJob = (u64, String, bool);
+
 pub struct Previewer {
-    gen: Arc<AtomicU64>,
+    generation: Arc<Mutex<u64>>,
     pub result: Arc<ArcSwapOption<Loaded>>,
-    repaint: Arc<dyn Fn() + Send + Sync>,
+    tx: crossbeam_channel::Sender<PreviewJob>,
+    pending: crossbeam_channel::Receiver<PreviewJob>,
 }
 
 const MAX_IMAGE_BYTES: u64 = 64 << 20;
@@ -26,26 +29,42 @@ const TEXT_BYTES: usize = 16 << 10;
 
 impl Previewer {
     pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self { gen: Arc::new(AtomicU64::new(0)), result: Arc::new(ArcSwapOption::empty()), repaint }
+        let (tx, pending) = crossbeam_channel::bounded::<PreviewJob>(1);
+        let generation = Arc::new(Mutex::new(0));
+        let result = Arc::new(ArcSwapOption::empty());
+        // One slow decoder need not stall a subsequent selection. Queued
+        // work, however, is useful only for the latest selected row.
+        for _ in 0..2 {
+            let jobs = pending.clone();
+            let current = generation.clone();
+            let out = result.clone();
+            let repaint = repaint.clone();
+            std::thread::spawn(move || {
+                while let Ok((id, path, is_dir)) = jobs.recv() {
+                    let content = load(&path, is_dir);
+                    let guard = current.lock();
+                    if *guard == id {
+                        out.store(Some(Arc::new(Loaded { path, content })));
+                        drop(guard);
+                        repaint();
+                    }
+                }
+            });
+        }
+        Self { tx, pending, generation, result }
     }
 
-    /// 選択が変わったら呼ぶ。古い読み込みは結果を捨てる。
     pub fn request(&self, path: String, is_dir: bool) {
-        let my = self.gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let gen = self.gen.clone();
-        let out = self.result.clone();
-        let repaint = self.repaint.clone();
-        std::thread::spawn(move || {
-            let content = load(&path, is_dir);
-            if gen.load(Ordering::Acquire) == my {
-                out.store(Some(Arc::new(Loaded { path, content })));
-                repaint();
-            }
-        });
+        let mut generation = self.generation.lock();
+        *generation += 1;
+        let _ = self.pending.try_recv();
+        self.result.store(None);
+        let _ = self.tx.try_send((*generation, path, is_dir));
     }
 
     pub fn clear(&self) {
-        self.gen.fetch_add(1, Ordering::AcqRel);
+        *self.generation.lock() += 1;
+        let _ = self.pending.try_recv();
         self.result.store(None);
     }
 }
@@ -58,41 +77,76 @@ pub fn load_for_probe(path: &str) -> Content {
 
 /// サムネイル読み込み（非同期）。`request` で頼み、`take` で出来上がった分を受け取る。
 /// (パス, 復号した RGBA 画像 (サイズ, 画素) / 失敗なら None)
-pub type ThumbResult = (String, Option<([usize; 2], Vec<u8>)>);
+type Job = (String, u32);
+pub type ThumbResult = (Job, Option<([usize; 2], Vec<u8>)>);
+
+#[derive(Default)]
+struct View {
+    waiting: std::collections::VecDeque<Job>,
+    running: std::collections::HashSet<Job>,
+    closed: bool,
+}
 
 pub struct Thumbs {
-    tx: crossbeam_channel::Sender<(String, u32)>,
+    view: Arc<(Mutex<View>, Condvar)>,
     rx: crossbeam_channel::Receiver<ThumbResult>,
 }
 
 impl Thumbs {
     pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let (tx, jobs) = crossbeam_channel::unbounded::<(String, u32)>();
-        let (done_tx, rx) = crossbeam_channel::unbounded();
-        for _ in 0..4 {
-            let jobs = jobs.clone();
+        let view = Arc::new((Mutex::new(View::default()), Condvar::new()));
+        const WORKERS: usize = 4;
+        let (done_tx, rx) = crossbeam_channel::bounded(WORKERS);
+        for _ in 0..WORKERS {
+            let view = view.clone();
             let done_tx = done_tx.clone();
             let repaint = repaint.clone();
-            std::thread::spawn(move || {
-                while let Ok((path, size)) = jobs.recv() {
-                    let r = std::fs::metadata(&path).ok().filter(|m| m.len() <= MAX_IMAGE_BYTES).and_then(|_| image::open(&path).ok()).map(|img| {
-                        let t = img.thumbnail(size, size).to_rgba8();
-                        ([t.width() as usize, t.height() as usize], t.into_raw())
-                    });
-                    let _ = done_tx.send((path, r));
-                    repaint();
-                }
+            std::thread::spawn(move || loop {
+                let (lock, cv) = &*view;
+                let (path, size) = {
+                    let mut state = lock.lock();
+                    loop {
+                        if state.closed { return; }
+                        if let Some(job) = state.waiting.pop_front() {
+                            if state.running.insert(job.clone()) { break job; }
+                        } else {
+                            cv.wait(&mut state);
+                        }
+                    }
+                };
+                let r = std::fs::metadata(&path).ok().filter(|m| m.len() <= MAX_IMAGE_BYTES).and_then(|_| image::open(&path).ok()).map(|img| {
+                    let t = img.thumbnail(size, size).to_rgba8();
+                    ([t.width() as usize, t.height() as usize], t.into_raw())
+                });
+                if done_tx.send(((path, size), r)).is_err() { return; }
+                repaint();
             });
         }
-        Self { tx, rx }
+        Self { view, rx }
     }
 
-    pub fn request(&self, path: String, size: u32) {
-        let _ = self.tx.send((path, size));
+    /// Replace the viewport, rather than enqueueing the history of scrolling.
+    pub fn visible(&self, paths: Vec<String>, size: u32) {
+        let (lock, cv) = &*self.view;
+        let mut state = lock.lock();
+        state.waiting = paths.into_iter().map(|p| (p, size)).filter(|job| !state.running.contains(job)).collect();
+        if !state.waiting.is_empty() { cv.notify_all(); }
     }
 
     pub fn take(&self) -> Vec<ThumbResult> {
-        self.rx.try_iter().collect()
+        let done: Vec<_> = self.rx.try_iter().collect();
+        if !done.is_empty() {
+            let mut state = self.view.0.lock();
+            for (job, _) in &done { state.running.remove(job); }
+        }
+        done
+    }
+}
+
+impl Drop for Thumbs {
+    fn drop(&mut self) {
+        self.view.0.lock().closed = true;
+        self.view.1.notify_all();
     }
 }
 

@@ -11,7 +11,7 @@ fn main() {
     let exts = ["txt", "rs", "js", "png", "jpg", "dll", "exe", "h", "cpp", "json", "md", "log", "", "pdf", "zip"];
     let t0 = Instant::now();
     let mut v = VolumeIndex::new(VolumeMeta { display_root: "C:".into(), ..Default::default() });
-    v.by_recno = vec![u32::MAX; n + 16];
+    v.by_recno = accio_index::column::Column::filled(n + 16, u32::MAX);
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = || {
         rng ^= rng << 13;

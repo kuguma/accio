@@ -2,6 +2,7 @@
 
 - Status: Agent Working Decision (AWD)
 - 関連: [[0001-indexing-by-raw-mft-and-usn]]
+- 更新: v5 の配置・永続化・削除と改名の管理は [ADR 0006](0006-resident-index.md) を参照。以下の計測は旧方式のもの。
 
 ## 制約
 

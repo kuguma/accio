@@ -192,7 +192,14 @@ impl Engine {
             .spawn(move || {
                 crate::background::enter();
                 me.status.lock().discovering = true;
-                let vols = discover_volumes(Duration::from_secs(5));
+                let mut vols = discover_volumes(Duration::from_secs(5));
+                // The one-time v4 import must not queue every small searchable
+                // drive behind the largest MFT on the machine.
+                vols.sort_by_cached_key(|v| {
+                    let path = me.store_path(v);
+                    if store::is_legacy(&path) { path.metadata().map_or(u64::MAX, |m| m.len()) }
+                    else if path.is_file() { 0 } else { u64::MAX }
+                });
                 {
                     let mut st = me.status.lock();
                     st.discovering = false;
@@ -242,6 +249,21 @@ impl Engine {
             })
             .unwrap();
         self.workers.lock().push(h);
+        let me = self.clone();
+        self.workers.lock().push(std::thread::Builder::new().name("index-pages".into()).spawn(move || {
+            crate::background::enter();
+            while !me.shutdown.load(Ordering::Relaxed) {
+                std::thread::park_timeout(Duration::from_secs(4));
+                if me.shutdown.load(Ordering::Relaxed) || !accio_query::idle() { continue; }
+                for vol in me.index.volumes() {
+                    if me.shutdown.load(Ordering::Relaxed) || !accio_query::idle() { break; }
+                    // Never queue an exclusive lock in front of a search.
+                    if let Some(mut g) = vol.try_write() {
+                        if g.resolved { g.cool(); }
+                    }
+                }
+            }
+        }).unwrap());
     }
 
     /// フォルダ索引のライフサイクル: 走査 → 変更監視（ReadDirectoryChangesW）→ 変更が落ち着いたら再走査して差し替え。
@@ -290,6 +312,8 @@ impl Engine {
                 Ok(mut v) => {
                     v.order_name = v.compute_name_order();
                     v.order_covers = v.len();
+                    v.freeze();
+                    v.cool();
                     let n = v.live_count();
                     let shared = Arc::new(RwLock::new(v));
                     let mut cur = current.lock();
@@ -340,6 +364,8 @@ impl Engine {
                         if let Ok(mut v) = accio_index::folder::scan_folder(&root2, &me.shutdown, &|_| {}) {
                             v.order_name = v.compute_name_order();
                             v.order_covers = v.len();
+                            v.freeze();
+                            v.cool();
                             let n = v.live_count();
                             let shared = Arc::new(RwLock::new(v));
                             let mut cur = current.lock();
@@ -439,7 +465,7 @@ impl Engine {
         let root = v.meta.display_root.clone();
         let n = v.live_count();
         let shared = Arc::new(RwLock::new(v));
-        let existing = self.index.snapshot().into_iter().find(|x| x.read().meta.guid_path == guid);
+        let existing = self.index.volumes().into_iter().find(|x| x.read().meta.guid_path == guid);
         match existing {
             Some(old) => self.index.replace(&old, shared.clone()),
             None => self.index.push(shared.clone()),
@@ -484,6 +510,7 @@ impl Engine {
                 return;
             }
             let now = list(&self.data_dir);
+            seen.retain(|path, _| now.iter().any(|(p, _)| p == path));
             for (p, t) in now {
                 let changed = seen.get(&p).map(|old| *old != t).unwrap_or(true);
                 if changed {
@@ -546,7 +573,9 @@ impl Engine {
         // 1. 保存済み索引の読み込み
         let path = self.store_path(&info);
         let mut current: Option<SharedVolume> = None;
+        let mut dirty = false;
         if path.exists() {
+            let upgrade = store::is_legacy(&path);
             self.set_state(slot, |s| s.state = VolState::Loading);
             let t = Instant::now();
             match self.load_store(&path) {
@@ -563,6 +592,7 @@ impl Engine {
                         });
                         self.mark_ready();
                         self.bump();
+                        dirty = upgrade;
                         current = Some(shared);
                     } else {
                         log::warn!("{}: USN ジャーナルが巻き戻った/変わったため再スキャン", info.display_root());
@@ -595,8 +625,8 @@ impl Engine {
             match self.full_scan(slot, &info, &journal, None) {
                 Ok(v) => {
                     // 初回スキャン直後に保存しておく（次回起動を速くし、異常終了にも備える）
-                    self.save_volume(&v, &path);
                     self.build_name_order(&v);
+                    dirty = !self.save_volume(&v, &path);
                     current = Some(v);
                 }
                 Err(e) => {
@@ -611,8 +641,10 @@ impl Engine {
         let mut vol = current.unwrap();
         let mut buf = vec![0u8; 256 << 10];
         let mut last_save = Instant::now();
-        let mut dirty = false;
+        let mut last_freeze = Instant::now();
         let mut idle_ticks = 0u32;
+        let mut misses = 0u64;
+        let mut last_report = Instant::now();
         let mut seen_save = self.save_requested.load(Ordering::Relaxed);
         let mut seen_reindex = self.reindex_requested.load(Ordering::Relaxed);
         while !self.shutdown.load(Ordering::Relaxed) {
@@ -646,8 +678,11 @@ impl Engine {
                             g.meta.next_usn = next;
                         }
                         let n = (st.created + st.deleted + st.renamed + st.updated) as u64;
-                        if st.record_miss > 0 {
-                            log::warn!("{}: MFT レコード再読み取り失敗 {} 件 (USN 反映 {:?})", info.display_root(), st.record_miss, st);
+                        misses += st.record_miss as u64;
+                        if misses > 0 && last_report.elapsed() >= Duration::from_secs(60) {
+                            log::warn!("{}: MFT レコード再読み取り失敗 {} 件 / {}s", info.display_root(), misses, last_report.elapsed().as_secs());
+                            misses = 0;
+                            last_report = Instant::now();
                         }
                         if n > 0 {
                             applied_any = true;
@@ -707,12 +742,29 @@ impl Engine {
             } else {
                 idle_ticks = idle_ticks.saturating_add(1);
             }
+            let pressure = {
+                let g = vol.read();
+                g.needs_packing() || journal.refs().is_some_and(|a| {
+                    let ids = a.ids.lock().unwrap_or_else(|e| e.into_inner());
+                    ids.len() > g.live_count() + (g.live_count() / 8).max(accio_index::column::ROWS)
+                })
+            };
+            if pressure {
+                self.maintenance.run(|| self.repack(&mut vol));
+                dirty = true;
+            } else if dirty && last_freeze.elapsed() >= Duration::from_secs(15) && accio_query::idle() {
+                // Do not wait for the next disk checkpoint to cool USN-dirtied
+                // pages. The volume owner is between batches, so no write
+                // request is queued ahead of foreground readers.
+                self.maintenance.run(|| vol.read().freeze());
+                if let Some(mut g) = vol.try_write() { g.cool(); }
+                last_freeze = Instant::now();
+            }
             let want_save = self.save_requested.load(Ordering::Relaxed);
             if want_save != seen_save {
                 seen_save = want_save;
-                self.save_volume(&vol, &path);
+                dirty = !self.save_volume(&vol, &path);
                 last_save = Instant::now();
-                dirty = false;
             }
             let want_reindex = self.reindex_requested.load(Ordering::Relaxed);
             if want_reindex != seen_reindex {
@@ -720,10 +772,9 @@ impl Engine {
                 log::info!("{}: 再索引の要求", info.display_root());
                 match self.full_scan(slot, &info, &journal, Some(&vol)) {
                     Ok(v) => {
-                        self.save_volume(&v, &path);
                         self.build_name_order(&v);
+                        dirty = !self.save_volume(&v, &path);
                         vol = v;
-                        dirty = false;
                         last_save = Instant::now();
                     }
                     Err(e) => log::error!("{}: 再索引失敗: {e}", info.display_root()),
@@ -733,9 +784,6 @@ impl Engine {
             // （保存が無いと次回起動で USN が巻き戻ったとみなしてフルスキャンになる）
             let overdue = dirty && last_save.elapsed() > Duration::from_secs(300);
             if (dirty && last_save.elapsed() > self.save_settle && idle_ticks > 10) || overdue {
-                self.save_volume(&vol, &path);
-                last_save = Instant::now();
-                dirty = false;
                 let (n, covers) = {
                     let g = vol.read();
                     (g.len(), g.order_covers)
@@ -743,6 +791,9 @@ impl Engine {
                 if n - covers > 10_000 || (n - covers) * 100 > n {
                     self.build_name_order(&vol);
                 }
+                dirty = !self.save_volume(&vol, &path);
+                last_save = Instant::now();
+                last_freeze = last_save;
             }
             // 変化が続いている間は細かく、静かなら緩く
             let wait = if idle_ticks < 3 { 250 } else { 1000 };
@@ -785,30 +836,51 @@ impl Engine {
         }
     }
 
-    fn save_volume(&self, vol: &SharedVolume, path: &std::path::Path) {
-        self.maintenance.run(|| self.save_volume_inner(vol, path));
+    fn sync_refs(&self, vol: &SharedVolume) -> Option<Arc<RefsAdapter>> {
+        let adapter = self.refs.lock().get(&vol.read().meta.guid_path).cloned()?;
+        let saved = adapter.ids.lock().unwrap_or_else(|e| e.into_inner()).to_saved();
+        vol.write().refs_ids = saved;
+        Some(adapter)
     }
 
-    fn save_volume_inner(&self, vol: &SharedVolume, path: &std::path::Path) {
+    // Only the journal owner calls this, between complete batches. Readers
+    // that already hold the old Arc finish against the old row numbering.
+    fn repack(&self, vol: &mut SharedVolume) {
+        let adapter = self.sync_refs(vol);
         let t = Instant::now();
-        // 書き込みロックは compact（溢れた名前があるときだけ）と ID 表の書き戻しの間だけ。
-        // 列の複製は読み取りロック（0.3 秒程度）、圧縮と書き出し（数秒）はロック外で行う
-        let snap = {
-            let mut g = vol.write();
-            if !g.overflow.is_empty() {
-                g.compact();
-            }
-            if let Some(a) = self.refs.lock().get(&g.meta.guid_path) {
-                g.refs_ids = a.ids.lock().unwrap_or_else(|e| e.into_inner()).to_saved();
-            }
-            let g = parking_lot::RwLockWriteGuard::downgrade(g);
-            store::Snapshot::take(&g)
-        };
-        let root = vol.read().meta.display_root.clone();
-        match snap.write(path) {
-            Ok(()) => log::info!("{root}: 索引保存 {:.2}s", t.elapsed().as_secs_f64()),
-            Err(e) => log::error!("{root}: 索引保存失敗: {e}"),
+        let mut dense = vol.read().packed();
+        if let Some(a) = adapter {
+            *a.ids.lock().unwrap_or_else(|e| e.into_inner()) = IdMap::from_saved(&dense.refs_ids);
         }
+        dense.order_name = dense.compute_name_order();
+        dense.order_covers = dense.len();
+        dense.freeze();
+        dense.cool();
+        log::info!("{}: 索引整理 {} → {} 件 {:.2}s", dense.meta.display_root, vol.read().len(), dense.len(), t.elapsed().as_secs_f64());
+        let next = Arc::new(RwLock::new(dense));
+        self.index.replace(vol, next.clone());
+        *vol = next;
+        self.bump();
+    }
+
+    fn save_volume(&self, vol: &SharedVolume, path: &std::path::Path) -> bool {
+        self.maintenance.run(|| {
+            let t = Instant::now();
+            self.sync_refs(vol);
+            let g = vol.read();
+            let root = &g.meta.display_root;
+            g.freeze();
+            match store::save(&g, path) {
+                Ok(()) => {
+                    log::info!("{root}: 索引保存 {:.2}s", t.elapsed().as_secs_f64());
+                    true
+                }
+                Err(e) => {
+                    log::error!("{root}: 索引保存失敗: {e}");
+                    false
+                }
+            }
+        })
     }
 
     /// MFT をフルスキャンして新しいボリューム索引を作り、`replace_target` があれば差し替える。
@@ -970,9 +1042,13 @@ impl Engine {
             // Sort before publishing: a low-priority reader must not hold the
             // live volume lock while a journal writer queues ahead of searches.
             let t = Instant::now();
-            v.order_name = v.compute_name_order();
-            v.order_covers = v.len();
-            log::info!("{}: 名前順の順列 {} 件 {:.2}s", v.meta.display_root, v.len(), t.elapsed().as_secs_f64());
+            if v.order_name.is_empty() {
+                v.order_name = v.compute_name_order();
+                v.order_covers = v.len();
+                v.freeze();
+                v.cool();
+            }
+            log::info!("{}: {} 件, 索引 {} bytes, 公開まで {:.3}s, 順列準備 {:.3}s", v.meta.display_root, v.len(), v.heap_bytes(), self.started.elapsed().as_secs_f64(), t.elapsed().as_secs_f64());
             Ok(v)
         })
     }
@@ -985,6 +1061,7 @@ impl Engine {
             if handles.is_empty() {
                 break;
             }
+            for h in &handles { h.thread().unpark(); }
             for h in handles {
                 let _ = h.join();
             }

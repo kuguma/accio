@@ -17,16 +17,10 @@ fn main() {
             match accio_index::store::load(&e.path()) {
                 Ok(v) => {
                     eprintln!(
-                        "{}: {} entries ({:.0} MB heap: arena {:.0} orig {:.0} cols {:.0} cold {:.0} by_recno {:.0} order {:.0})",
+                        "{}: {} entries ({:.0} MB resident index)",
                         v.meta.display_root,
                         v.live_count(),
                         v.heap_bytes() as f64 / 1e6,
-                        v.arena.len() as f64 / 1e6,
-                        v.orig_arena.len() as f64 / 1e6,
-                        (v.name_off.len() * 4 + v.name_len.len() * 2 + v.parent.len() * 4 + v.flags.len() * 2 + v.attrs.len() * 4 + v.orig_off.len() * 4 + v.orig_len.len() * 2) as f64 / 1e6,
-                        (v.size.len() * 8 + v.mtime_s.len() * 4 + v.ctime_s.len() * 4 + v.recno.len() * 4 + v.seq.len() * 2) as f64 / 1e6,
-                        v.by_recno.len() as f64 * 4.0 / 1e6,
-                        v.order_name.len() as f64 * 4.0 / 1e6
                     );
                     vols.push(Arc::new(RwLock::new(v)));
                 }

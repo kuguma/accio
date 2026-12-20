@@ -1,6 +1,20 @@
 //! 1 ボリューム分の索引本体。
 
+use crate::column::{Column, Names, Offsets, ROWS};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 pub type EntryId = u32;
+
+/// A row number is meaningful only within one published layout.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Layout(pub u64);
+
+impl Default for Layout {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 pub const NONE: u32 = u32::MAX;
 
 /// `flags` のビット。下位 16bit はそのまま FILE_ATTRIBUTE_* を保持しない（`attrs` が別にある）。
@@ -27,32 +41,33 @@ pub struct VolumeMeta {
 #[derive(Default)]
 pub struct VolumeIndex {
     pub meta: VolumeMeta,
+    pub layout: Layout,
     // ---- 検索ホット列（起動時にまず読み込む）----
     /// 小文字化名の連続バッファ。エントリ順に追記される。
-    pub arena: Vec<u8>,
-    pub name_off: Vec<u32>,
-    pub name_len: Vec<u16>,
-    pub parent: Vec<EntryId>,
-    pub flags: Vec<u16>,
-    pub attrs: Vec<u32>,
+    pub arena: Names,
+    pub name_off: Offsets,
+    pub name_len: Column<u16>,
+    pub parent: Column<EntryId>,
+    pub flags: Column<u16>,
+    pub attrs: Column<u32>,
     // ---- コールド列 ----
     /// 原綴り名（小文字化で変化した名前のみ）。`orig_off == NONE` なら arena と同一。
-    pub orig_off: Vec<u32>,
-    pub orig_len: Vec<u16>,
-    pub orig_arena: Vec<u8>,
-    pub size: Vec<u64>,
+    pub orig_off: Column<u32>,
+    pub orig_len: Column<u16>,
+    pub orig_arena: Names,
+    pub size: Column<u64>,
     /// 更新/作成日時（UTC、1970 起点の秒。FILETIME は `mtime()` / `ctime()` で得る）
-    pub mtime_s: Vec<u32>,
-    pub ctime_s: Vec<u32>,
+    pub mtime_s: Column<u32>,
+    pub ctime_s: Column<u32>,
     /// 最終アクセス日時（同上）
-    pub atime_s: Vec<u32>,
+    pub atime_s: Column<u32>,
     /// MFT レコード番号（下位 32bit）とシーケンス番号。FRN は `frn()` で得る
-    pub recno: Vec<u32>,
-    pub seq: Vec<u16>,
+    pub recno: Column<u32>,
+    pub seq: Column<u16>,
     /// MFT レコード番号 → 先頭エントリ
-    pub by_recno: Vec<EntryId>,
-    /// 伸びるリネームで主アリーナに収まらなかった名前 (lower, orig)
-    pub overflow: Vec<(String, String)>,
+    pub by_recno: Column<EntryId>,
+    /// One pending spelling per renamed row (row, lower, original).
+    pub overflow: Vec<(EntryId, String, String)>,
     pub live: usize,
     /// 名前順（小文字化名、同名はエントリ順）の順列。先頭 `order_covers` 件のエントリだけを含む。
     /// 空なら未計算。追記されたエントリ（`order_covers` 以降）は検索側で別途ソートして合流させる。
@@ -146,27 +161,36 @@ impl VolumeIndex {
     pub fn lower_name(&self, i: EntryId) -> &[u8] {
         let i = i as usize;
         if self.flags[i] & FLAG_OVERFLOW != 0 {
-            self.overflow[self.orig_off[i] as usize].0.as_bytes()
+            self.overflow[self.orig_off[i] as usize].1.as_bytes()
         } else {
-            let o = self.name_off[i] as usize;
-            &self.arena[o..o + self.name_len[i] as usize]
+            self.base_name(i as u32)
         }
+    }
+
+    #[inline]
+    pub fn offsets(&self, row: usize) -> &[u32] {
+        self.name_off.block(row, &self.arena, &self.name_len)
+    }
+
+    /// The base permutation never changes on a rename: exclude patched
+    /// rows at query time and merge their new names with appended rows.
+    pub fn base_name(&self, i: EntryId) -> &[u8] {
+        let i = i as usize;
+        self.arena.slice(i, self.offsets(i)[i % ROWS], self.name_len[i])
     }
 
     /// 表示用の原綴り名。
     pub fn name(&self, i: EntryId) -> &str {
         let iu = i as usize;
         if self.flags[iu] & FLAG_OVERFLOW != 0 {
-            return &self.overflow[self.orig_off[iu] as usize].1;
+            return &self.overflow[self.orig_off[iu] as usize].2;
         }
         let b = if self.orig_off[iu] == NONE {
             self.lower_name(i)
         } else {
-            let o = self.orig_off[iu] as usize;
-            &self.orig_arena[o..o + self.orig_len[iu] as usize]
+            self.orig_arena.slice(iu, self.orig_off[iu], self.orig_len[iu])
         };
-        // SAFETY: アリーナには常に有効な UTF-8 の名前だけを書き込む（push_raw）。
-        unsafe { std::str::from_utf8_unchecked(b) }
+        std::str::from_utf8(b).expect("validated index name")
     }
 
     /// 親ディレクトリのフルパス（末尾 `\` なし）。ルート直下なら `C:`。親未解決なら `?`。
@@ -230,18 +254,7 @@ impl VolumeIndex {
             self.dir_epoch += 1;
         }
         let lower = lowercase(name);
-        let off = self.arena.len() as u32;
-        self.arena.extend_from_slice(lower.as_bytes());
-        self.name_off.push(off);
-        self.name_len.push(lower.len().min(u16::MAX as usize) as u16);
-        if lower == name {
-            self.orig_off.push(NONE);
-            self.orig_len.push(0);
-        } else {
-            self.orig_off.push(self.orig_arena.len() as u32);
-            self.orig_len.push(name.len().min(u16::MAX as usize) as u16);
-            self.orig_arena.extend_from_slice(name.as_bytes());
-        }
+        self.push_name(lower.as_bytes(), name.as_bytes());
         self.parent.push(parent);
         self.flags.push(0);
         self.attrs.push(attrs);
@@ -255,7 +268,7 @@ impl VolumeIndex {
         let recno = (frn & 0x0000_FFFF_FFFF_FFFF) as usize;
         // MFT が成長して by_recno の範囲を超えたら伸ばす（USN 追従で新しいレコード番号が来る）
         if recno >= self.by_recno.len() && !self.by_recno.is_empty() && recno < self.by_recno.len() + (1 << 24) {
-            self.by_recno.resize(recno + 1024, NONE);
+            self.by_recno.grow(recno + 1024, NONE);
         }
         if recno < self.by_recno.len() {
             if self.by_recno[recno] == NONE {
@@ -267,45 +280,30 @@ impl VolumeIndex {
         id
     }
 
-    /// 名前を変更する。収まれば主アリーナ内で上書き、収まらなければ overflow へ。
+    pub(crate) fn push_name(&mut self, lower: &[u8], orig: &[u8]) {
+        let i = self.name_len.len();
+        self.name_off.push(i, self.arena.append(i, lower));
+        self.name_len.push(lower.len() as u16);
+        let distinct = lower != orig;
+        let off = self.orig_arena.append(i, if distinct { orig } else { &[] });
+        self.orig_off.push(if distinct { off } else { NONE });
+        self.orig_len.push(if distinct { orig.len() as u16 } else { 0 });
+    }
+
+    /// Leave the packed name pages untouched. Repeated renames replace one
+    /// pending spelling, including case changes and shorter names.
     pub fn rename(&mut self, i: EntryId, new_name: &str) {
-        let iu = i as usize;
-        if self.attrs[iu] & ATTR_DIRECTORY != 0 {
+        let i = i as usize;
+        if self.attrs[i] & ATTR_DIRECTORY != 0 {
             self.dir_epoch += 1;
         }
-        let lower = lowercase(new_name);
-        let same = lower == new_name;
-        if self.flags[iu] & FLAG_OVERFLOW != 0 {
-            self.overflow[self.orig_off[iu] as usize] = (lower, new_name.to_string());
-            return;
-        }
-        let cap = self.name_len[iu] as usize;
-        if lower.len() <= cap {
-            let o = self.name_off[iu] as usize;
-            self.arena[o..o + lower.len()].copy_from_slice(lower.as_bytes());
-            for b in &mut self.arena[o + lower.len()..o + cap] {
-                *b = 0;
-            }
-            self.name_len[iu] = lower.len() as u16;
-            if same {
-                self.orig_off[iu] = NONE;
-                self.orig_len[iu] = 0;
-            } else {
-                self.orig_off[iu] = self.orig_arena.len() as u32;
-                self.orig_len[iu] = new_name.len() as u16;
-                self.orig_arena.extend_from_slice(new_name.as_bytes());
-            }
+        let pair = (i as u32, lowercase(new_name), new_name.to_string());
+        if self.flags[i] & FLAG_OVERFLOW != 0 {
+            self.overflow[self.orig_off[i] as usize] = pair;
         } else {
-            // 旧スロットは 0 埋めして一致しないようにする
-            let o = self.name_off[iu] as usize;
-            for b in &mut self.arena[o..o + cap] {
-                *b = 0;
-            }
-            self.name_len[iu] = 0;
-            self.orig_off[iu] = self.overflow.len() as u32;
-            self.orig_len[iu] = 0;
-            self.flags[iu] |= FLAG_OVERFLOW;
-            self.overflow.push((lower, new_name.to_string()));
+            self.flags[i] |= FLAG_OVERFLOW;
+            self.orig_off[i] = self.overflow.len() as u32;
+            self.overflow.push(pair);
         }
     }
 
@@ -319,13 +317,6 @@ impl VolumeIndex {
             self.dir_epoch += 1;
         }
         self.live -= 1;
-        if self.flags[iu] & FLAG_OVERFLOW == 0 {
-            let o = self.name_off[iu] as usize;
-            let l = self.name_len[iu] as usize;
-            for b in &mut self.arena[o..o + l] {
-                *b = 0;
-            }
-        }
         let recno = self.recno[iu] as usize;
         if recno < self.by_recno.len() && self.by_recno[recno] == i {
             // 先頭を消したら別名（ハードリンク）を昇格させる
@@ -379,15 +370,14 @@ impl VolumeIndex {
     /// `name_off` は主アリーナについて単調増加（追記のみ）なので二分探索できる。
     #[inline]
     pub fn entry_at_arena_pos(&self, pos: u32, hit_len: u32) -> Option<EntryId> {
-        let i = self.name_off.partition_point(|&o| o <= pos);
-        if i == 0 {
+        let row = self.arena.row_block_at(pos as usize)?;
+        let offsets = self.offsets(row);
+        let i = offsets.partition_point(|&o| o <= pos).checked_sub(1)?;
+        let k = row + i;
+        if self.flags[k] & (FLAG_DELETED | FLAG_OVERFLOW) != 0 {
             return None;
         }
-        let k = i - 1;
-        if self.flags[k] & FLAG_DELETED != 0 {
-            return None;
-        }
-        let end = self.name_off[k] + self.name_len[k] as u32;
+        let end = offsets[i] + self.name_len[k] as u32;
         if pos + hit_len <= end {
             Some(k as EntryId)
         } else {
@@ -431,65 +421,144 @@ impl VolumeIndex {
         }
     }
 
-    /// 主アリーナを詰め直し、overflow を解消する（保存前に呼ぶ）。
-    pub fn compact(&mut self) {
-        let n = self.len();
-        let mut arena = Vec::with_capacity(self.arena.len());
-        let mut orig_arena = Vec::with_capacity(self.orig_arena.len());
-        let mut name_off = Vec::with_capacity(n);
-        let mut name_len = Vec::with_capacity(n);
-        let mut orig_off = Vec::with_capacity(n);
-        let mut orig_len = Vec::with_capacity(n);
-        for i in 0..n {
-            let lower = self.lower_name(i as u32).to_vec();
-            let orig = self.name(i as u32).as_bytes().to_vec();
-            name_off.push(arena.len() as u32);
-            name_len.push(lower.len() as u16);
-            arena.extend_from_slice(&lower);
-            if orig == lower {
-                orig_off.push(NONE);
-                orig_len.push(0);
-            } else {
-                orig_off.push(orig_arena.len() as u32);
-                orig_len.push(orig.len() as u16);
-                orig_arena.extend_from_slice(&orig);
+    /// Reclaim in proportion to live data, not elapsed time or a file limit.
+    /// A small index may accumulate one page before it is rewritten.
+    pub fn needs_packing(&self) -> bool {
+        self.len().saturating_sub(self.live) + self.overflow.len()
+            >= (self.live / 16).max(crate::column::ROWS)
+    }
+
+    /// ReFS record numbers are synthetic. Reassign only live IDs, preserving
+    /// the root and all aliases of each file, before replacing the adapter.
+    pub fn pack_refs(&mut self) {
+        use accio_ntfs::refs::{IdMap, ROOT_RECNO};
+        if self.refs_ids.is_empty() { return; }
+        let old = IdMap::from_saved(&self.refs_ids);
+        let mut ids = IdMap::default();
+        if let Some(root) = old.id_of(ROOT_RECNO) { ids.set_root(root); }
+        for i in 1..self.len() {
+            if let Some(id) = old.id_of(self.recno[i] as u64) {
+                self.recno[i] = ids.recno_of(id) as u32;
             }
-            self.flags[i] &= !FLAG_OVERFLOW;
         }
-        self.arena = arena;
-        self.orig_arena = orig_arena;
-        self.name_off = name_off;
-        self.name_len = name_len;
-        self.orig_off = orig_off;
-        self.orig_len = orig_len;
-        self.overflow.clear();
+        self.refs_ids = ids.to_saved();
+        self.meta.mft_records = ids.len() as u64 + 1024;
+        self.by_recno = Column::filled(self.meta.mft_records as usize, NONE);
+        for i in 0..self.len() {
+            if let Some(slot) = self.by_recno.get_mut(self.recno[i] as usize) {
+                if *slot == NONE { *slot = i as u32; }
+            }
+        }
+        self.rebuild_multi();
+    }
+
+    /// A fresh layout is published as a new SharedVolume. No ID in an
+    /// outstanding result can then refer to a different file.
+    pub fn packed(&self) -> Self {
+        let mut remap = vec![NONE; self.len()];
+        let mut next = 0;
+        for (slot, &flags) in remap.iter_mut().zip(self.flags.iter()) {
+            if flags & FLAG_DELETED == 0 {
+                *slot = next;
+                next += 1;
+            }
+        }
+        let mut out = Self {
+            meta: self.meta.clone(),
+            resolved: self.resolved,
+            by_recno: Column::filled(self.by_recno.len(), NONE),
+            refs_ids: self.refs_ids.clone(),
+            ..Default::default()
+        };
+        for (i, &id) in remap.iter().enumerate() {
+            if id == NONE { continue; }
+            let parent = remap.get(self.parent[i] as usize).copied().unwrap_or(NONE);
+            out.push_name(self.lower_name(i as u32), self.name(i as u32).as_bytes());
+            out.parent.push(parent);
+            out.flags.push(0);
+            out.attrs.push(self.attrs[i]);
+            out.size.push(self.size[i]);
+            out.mtime_s.push(self.mtime_s[i]);
+            out.ctime_s.push(self.ctime_s[i]);
+            out.atime_s.push(self.atime_s[i]);
+            out.recno.push(self.recno[i]);
+            out.seq.push(self.seq[i]);
+            if let Some(slot) = out.by_recno.get_mut(self.recno[i] as usize) {
+                if *slot == NONE {
+                    *slot = id;
+                } else {
+                    out.multi.entry(self.recno[i]).or_default().push(id);
+                }
+            }
+        }
+        out.live = next as usize;
+        out.pack_refs();
+        out
+    }
+
+    pub fn compact(&mut self) {
+        *self = self.packed();
+    }
+
+    /// Encode under a shared lock; readers can still use the decoded pages.
+    pub fn freeze(&self) {
+        self.arena.column().freeze();
+        self.orig_arena.column().freeze();
+        self.name_len.freeze();
+        self.orig_off.freeze();
+        self.orig_len.freeze();
+        self.parent.freeze();
+        self.flags.freeze();
+        self.attrs.freeze();
+        self.size.freeze();
+        self.mtime_s.freeze();
+        self.ctime_s.freeze();
+        self.atime_s.freeze();
+        self.recno.freeze();
+        self.seq.freeze();
+        self.by_recno.freeze();
+    }
+
+    /// Dirty pages without an encoded copy stay resident until the next freeze.
+    pub fn cool(&mut self) {
+        self.arena.cool();
+        self.orig_arena.cool();
+        self.name_len.cool();
+        self.orig_off.cool();
+        self.orig_len.cool();
+        self.parent.cool();
+        self.flags.cool();
+        self.attrs.cool();
+        self.size.cool();
+        self.mtime_s.cool();
+        self.ctime_s.cool();
+        self.atime_s.cool();
+        self.recno.cool();
+        self.seq.cool();
+        self.by_recno.cool();
+        self.name_off.cool();
     }
 
     /// 名前順の順列を計算する（並列ソート）。読み取りロック下で呼べるよう &self で計算して返す。
     pub fn compute_name_order(&self) -> Vec<EntryId> {
         use rayon::prelude::*;
         let mut v: Vec<EntryId> = (0..self.len() as EntryId).collect();
-        v.par_sort_unstable_by(|&a, &b| self.lower_name(a).cmp(self.lower_name(b)).then(a.cmp(&b)));
+        v.par_sort_unstable_by(|&a, &b| self.base_name(a).cmp(self.base_name(b)).then(a.cmp(&b)));
         v
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.arena.len()
-            + self.orig_arena.len()
-            + self.name_off.len() * 4
-            + self.name_len.len() * 2
-            + self.parent.len() * 4
-            + self.flags.len() * 2
-            + self.attrs.len() * 4
-            + self.orig_off.len() * 4
-            + self.orig_len.len() * 2
-            + self.size.len() * 8
-            + self.mtime_s.len() * 4
-            + self.ctime_s.len() * 4
-            + self.atime_s.len() * 4
-            + self.recno.len() * 4
-            + self.seq.len() * 2
-            + self.by_recno.len() * 4
+        self.arena.column().heap_bytes() + self.orig_arena.column().heap_bytes()
+            + self.name_len.heap_bytes() + self.parent.heap_bytes() + self.flags.heap_bytes()
+            + self.attrs.heap_bytes() + self.orig_off.heap_bytes() + self.orig_len.heap_bytes()
+            + self.size.heap_bytes() + self.mtime_s.heap_bytes() + self.ctime_s.heap_bytes()
+            + self.atime_s.heap_bytes() + self.recno.heap_bytes() + self.seq.heap_bytes()
+            + self.name_off.heap_bytes() + self.by_recno.heap_bytes() + self.order_name.capacity() * 4
+            + self.refs_ids.capacity() * 8
+            + self.overflow.capacity() * size_of::<(EntryId, String, String)>()
+            + self.overflow.iter().map(|(_, a, b)| a.capacity() + b.capacity()).sum::<usize>()
+            + self.multi.capacity() * size_of::<(u32, Vec<EntryId>)>()
+            + self.multi.values().map(|ids| ids.capacity() * 4).sum::<usize>()
     }
 }
 

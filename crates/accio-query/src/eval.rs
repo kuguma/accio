@@ -167,7 +167,7 @@ pub struct SearchOpts {
     pub match_diacritics: bool,
 }
 
-const CHUNK: usize = 1 << 14;
+const CHUNK: usize = accio_index::column::ROWS;
 
 pub type Cancel<'a> = &'a (dyn Fn() -> bool + Sync);
 
@@ -216,11 +216,10 @@ fn scan_substring(v: &VolumeIndex, needle: &[u8], cancel: Cancel, check: impl Fn
         }
         let a = c * CHUNK;
         let b = (a + CHUNK).min(n);
-        let start = v.name_off[a] as usize;
-        let end = if b < n { v.name_off[b] as usize } else { v.arena.len() };
-        let offs = &v.name_off[a..b];
+        let (start, names) = v.arena.block(a);
+        let offs = v.offsets(a);
         let mut local = vec![0u64; (b - a).div_ceil(64) + 1];
-        for pos in finder.find_iter(&v.arena[start..end]) {
+        for pos in finder.find_iter(names) {
             let gp = (start + pos) as u32;
             // チャンク内で最後の name_off <= gp
             let k = offs.partition_point(|&o| o <= gp);
@@ -228,10 +227,10 @@ fn scan_substring(v: &VolumeIndex, needle: &[u8], cancel: Cancel, check: impl Fn
                 continue;
             }
             let e = a + k - 1;
-            if v.flags[e] & FLAG_DELETED != 0 {
+            if v.flags[e] & (FLAG_DELETED | accio_index::volume::FLAG_OVERFLOW) != 0 {
                 continue;
             }
-            let o = v.name_off[e];
+            let o = offs[k - 1];
             if gp + nl <= o + v.name_len[e] as u32 && check(e, (gp - o) as usize) {
                 local[(e - a) >> 6] |= 1u64 << (e & 63);
             }
@@ -246,10 +245,12 @@ fn scan_substring(v: &VolumeIndex, needle: &[u8], cancel: Cancel, check: impl Fn
         Ok(())
     });
     ok.ok()?;
+    if v.overflow.is_empty() { return Some(bs); }
     // overflow（主アリーナ外の名前）
-    for (i, &f) in v.flags.iter().enumerate() {
-        if f & accio_index::volume::FLAG_OVERFLOW != 0 && f & FLAG_DELETED == 0 {
-            let name = v.lower_name(i as u32);
+    for &(id, ref lower, _) in &v.overflow {
+        let i = id as usize;
+        if !v.is_deleted(id) {
+            let name = lower.as_bytes();
             if let Some(p) = finder.find(name) {
                 if check(i, p) {
                     words[i >> 6].fetch_or(1u64 << (i & 63), Ordering::Relaxed);

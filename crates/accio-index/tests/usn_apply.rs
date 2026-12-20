@@ -39,7 +39,7 @@ fn ev(frn_: u64, parent: u64, name: &str, reason: u32, attrs: u32) -> UsnEvent {
 
 fn base() -> (RwLock<VolumeIndex>, Fake) {
     let mut v = VolumeIndex::new(VolumeMeta { display_root: "T:".into(), ..Default::default() });
-    v.by_recno = vec![NONE; 1000];
+    v.by_recno = accio_index::column::Column::filled(1000, NONE);
     v.by_recno[5] = 0;
     let root = frn(5, 5);
     let d1 = frn(100, 1);
@@ -55,6 +55,92 @@ fn base() -> (RwLock<VolumeIndex>, Fake) {
 
 fn paths(v: &VolumeIndex) -> Vec<String> {
     (0..v.len() as u32).filter(|&i| !v.is_deleted(i)).map(|i| format!("{} {}", v.full_path(i), v.size[i as usize])).collect()
+}
+
+#[test]
+fn reused_record_does_not_turn_into_an_unbounded_list_of_aliases() {
+    let (vol, mut src) = base();
+    let parent = frn(100, 1);
+    let old = frn(101, 1);
+    vol.write().push_raw("alias", 1, 0, 0, 0, 0, old);
+    for seq in 2..=256 {
+        let next = frn(101, seq);
+        src.0.insert(next, rec(next, parent, "new.txt", false, 9, 1));
+        for _ in 0..2 {
+            update::apply(&vol, &src, &[ev(next, parent, "new.txt", FILE_CREATE | CLOSE, 0x20)]);
+        }
+        update::apply(&vol, &src, &[ev(old, parent, "a.txt", FILE_DELETE | CLOSE, 0x20)]);
+        let g = vol.read();
+        assert_eq!(g.live_count(), 3);
+        assert_eq!(g.entries_by_recno(101).len(), 1);
+        assert_eq!(g.frn(g.entry_by_recno(101).unwrap()), next);
+        assert_eq!(g.size[0], 9);
+    }
+}
+
+#[test]
+fn link_notifications_follow_the_complete_record_not_the_reported_name() {
+    let (vol, mut src) = base();
+    let file = frn(101, 1);
+    let dir = frn(100, 1);
+    let notify = ev(file, dir, "a.txt", HARD_LINK_CHANGE | CLOSE, 0x20);
+    let names = &mut src.0.get_mut(&file).unwrap().names;
+    names.push(MftName { parent: 5, parent_seq: 5, name: "a.txt".into() });
+    names.push(MftName { parent: 100, parent_seq: 1, name: "á.txt".into() });
+    let st = update::apply(&vol, &src, std::slice::from_ref(&notify));
+    assert_eq!((st.created, st.deleted), (2, 0));
+    for i in 0..5000 {
+        let alias = format!("temporary-{i}");
+        src.0.get_mut(&file).unwrap().names.push(MftName { parent: 100, parent_seq: 1, name: alias.clone() });
+        let st = update::apply(&vol, &src, std::slice::from_ref(&notify));
+        assert_eq!(st.created, 1);
+        src.0.get_mut(&file).unwrap().names.pop();
+        let st = update::apply(&vol, &src, &[ev(file, dir, &alias, HARD_LINK_CHANGE | CLOSE, 0x20)]);
+        assert_eq!(st.deleted, 1);
+        let mut v = vol.write();
+        if v.needs_packing() { v.compact(); }
+        assert_eq!(v.entries_by_recno(101), [2, 3, 4]);
+        assert_eq!(v.size[0], 300);
+        assert_eq!(v.size[1], 200);
+        assert_eq!(v.live_count(), 5);
+    }
+    let v = vol.read();
+    assert!(v.len() < accio_index::column::ROWS + v.live_count());
+    assert_eq!(v.full_path(3), r"T:\a.txt");
+    assert_eq!(v.full_path(4), r"T:\docs\á.txt");
+}
+
+#[test]
+fn a_partial_record_is_not_evidence_of_link_removal() {
+    let (vol, mut src) = base();
+    let file = frn(101, 1);
+    let dir = frn(100, 1);
+    let mut v = vol.write();
+    v.push_raw("extension", 1, 0x20, 100, 1, 1, file);
+    v.recompute_dir_sizes();
+    drop(v);
+    src.0.get_mut(&file).unwrap().has_attr_list = true;
+    let st = update::apply(&vol, &src, &[
+        ev(file, dir, "a.txt", HARD_LINK_CHANGE | CLOSE, 0x20),
+        ev(file, dir, "other", FILE_DELETE | CLOSE, 0x20),
+    ]);
+    assert_eq!(st.deleted, 0);
+    assert_eq!(vol.read().entries_by_recno(101), [2, 3]);
+}
+
+#[test]
+fn rename_of_non_primary_link_does_not_overwrite_first_name() {
+    let (vol, mut src) = base();
+    let file = frn(101, 1);
+    let dir = frn(100, 1);
+    vol.write().push_raw("alias", 1, 0x20, 100, 1, 1, file);
+    src.0.get_mut(&file).unwrap().names.push(MftName { parent: 100, parent_seq: 1, name: "renamed".into() });
+    update::apply(&vol, &src, &[ev(file, dir, "renamed", RENAME_NEW_NAME | CLOSE, 0x20)]);
+    assert_eq!(vol.read().name(2), "a.txt");
+    assert_eq!(vol.read().name(3), "renamed");
+    src.0.get_mut(&file).unwrap().names[1].name = "RENAMED".into();
+    update::apply(&vol, &src, &[ev(file, dir, "RENAMED", RENAME_NEW_NAME | CLOSE, 0x20)]);
+    assert_eq!(vol.read().name(3), "RENAMED");
 }
 
 #[test]
@@ -109,7 +195,7 @@ fn create_update_rename_move_delete() {
         assert_eq!(v.size[0], 300);
         assert_eq!(v.live_count(), 4); // root, docs, renamed, newdir
     }
-    // 名前が短くなるリネームは主アリーナ内で上書きされ、旧名ではヒットしない
+    // 名前が短くなるリネームも旧名ではヒットしない
     let f3 = frn(102, 2); // 同じレコード番号の再利用（seq 違い）
     src.0.insert(f3, rec(f3, d1, "zz.log", false, 1, 1));
     update::apply(&vol, &src, &[ev(f3, d1, "zz.log", FILE_CREATE | CLOSE, 0x20)]);
@@ -157,5 +243,5 @@ fn compact_after_updates_roundtrips() {
     v.compact();
     assert!(v.overflow.is_empty());
     assert_eq!(v.name(2), "a-very-long-replacement-name.txt");
-    assert!(v.name_off.windows(2).all(|w| w[0] <= w[1]));
+    assert!(v.offsets(0).windows(2).all(|w| w[0] <= w[1]));
 }

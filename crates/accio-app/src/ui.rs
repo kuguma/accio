@@ -362,6 +362,7 @@ pub struct App {
     selected: Option<Hit>,
     selected_row: Option<usize>,
     seen_result: Option<Arc<Response>>,
+    detached_sources: Vec<WeakVolume>,
     scroll_to: Option<usize>,
     search_id: egui::Id,
     columns: Vec<Col>,
@@ -448,7 +449,7 @@ pub struct App {
     thumbs: crate::preview::Thumbs,
     /// パス → テクスチャ（None は画像でない/読めない）
     thumb_cache: std::collections::HashMap<String, Option<egui::TextureHandle>>,
-    thumb_pending: std::collections::HashSet<String>,
+    cached_thumb_size: u32,
     /// 検証用スクリプト（ACCIO_UI_SCRIPT）: egui のイベントを注入して UI の振る舞いを確かめる
     ui_script: Vec<String>,
     ui_script_wait: u32,
@@ -469,6 +470,8 @@ pub struct App {
     float_content_h: f32,
 }
 
+type WeakVolume = std::sync::Weak<parking_lot::RwLock<accio_index::VolumeIndex>>;
+
 /// タブごとに保持する検索状態。
 #[derive(Clone, Default)]
 struct TabState {
@@ -479,6 +482,7 @@ struct TabState {
     du: bool,
     du_path: Option<String>,
     selected: Option<Hit>,
+    sources: Vec<WeakVolume>,
 }
 
 /// 複数選択の一括リネーム（Everything の「Advanced Rename」相当の最小版）。
@@ -888,7 +892,7 @@ impl App {
             thumb_size,
             thumbs: crate::preview::Thumbs::new(repaint.clone()),
             thumb_cache: Default::default(),
-            thumb_pending: Default::default(),
+            cached_thumb_size: 0,
             ui_script: std::env::var("ACCIO_UI_SCRIPT").ok().map(|s| s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default(),
             ui_script_wait: 30,
             ui_script_until: None,
@@ -908,6 +912,7 @@ impl App {
             selected: None,
             selected_row: None,
             seen_result: None,
+            detached_sources: Vec::new(),
             scroll_to: None,
             search_id: egui::Id::new("search_box"),
         }
@@ -1010,6 +1015,13 @@ impl App {
     }
 
     /// 結果が差し替わったら選択行を引き直す。
+    fn selection_sources(&self) -> Vec<WeakVolume> {
+        match &self.seen_result {
+            Some(res) => res.volumes.iter().map(Arc::downgrade).collect(),
+            None => self.detached_sources.clone(),
+        }
+    }
+
     fn sync_selection(&mut self, res: &Option<Arc<Response>>) {
         let same = match (&self.seen_result, res) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -1019,6 +1031,45 @@ impl App {
         if same {
             return;
         }
+        // A suspended tab or hidden window must not pin an old index. Only
+        // restore its selection against the actual newly published result.
+        if let (None, Some(new)) = (&self.seen_result, res) {
+            let sources = std::mem::take(&mut self.detached_sources);
+            let same_layout = |hit: &Hit| {
+                let vi = hit.vol as usize;
+                sources.get(vi).zip(new.volumes.get(vi))
+                    .is_some_and(|(old, current)| old.ptr_eq(&Arc::downgrade(current)))
+            };
+            self.selected = self.selected.filter(same_layout);
+            self.multi.retain(same_layout);
+        }
+        // An entry number can be reused by a different layout. Rebind
+        // selections by file identity before interpreting them in new rows.
+        if let (Some(old), Some(new)) = (&self.seen_result, res) {
+            let changed = old.volumes.len() != new.volumes.len()
+                || old.volumes.iter().zip(&new.volumes).any(|(a, b)| !Arc::ptr_eq(a, b));
+            if changed {
+                let remap = |hit: Hit| -> Option<Hit> {
+                    let before = old.volumes.get(hit.vol as usize)?;
+                    let after = new.volumes.get(hit.vol as usize)?;
+                    if Arc::ptr_eq(before, after) { return Some(hit); }
+                    let a = before.try_read()?;
+                    let b = after.try_read()?;
+                    if a.meta.guid_path != b.meta.guid_path || a.is_deleted(hit.id) { return None; }
+                    let frn = a.frn(hit.id);
+                    let path = a.full_path(hit.id);
+                    b.entries_by_recno(frn & 0xffff_ffff).into_iter()
+                        .find(|&id| b.frn(id) == frn && b.full_path(id) == path)
+                        .map(|id| Hit { id, ..hit })
+                };
+                self.selected = self.selected.and_then(remap);
+                self.multi = self.multi.iter().copied().filter_map(remap).collect();
+                self.renaming = self.renaming.take().and_then(|(h, s)| remap(h).map(|id| (id, s)));
+                self.preview_for = None;
+                self.row_cache.clear();
+            }
+        }
+        self.run_info_cache = None;
         self.seen_result = res.clone();
         self.selected_row = match (&self.selected, res) {
             (Some(sel), Some(r)) => r.hits.iter().position(|h| h == sel),
@@ -1041,7 +1092,7 @@ impl App {
             let full = if d.path.is_empty() { d.name.clone() } else { format!("{}\\{}", d.path, d.name) };
             return Some((full, d.is_dir));
         }
-        let vols = self.engine.index.snapshot();
+        let vols = &self.seen_result.as_ref()?.volumes;
         let g = vols.get(hit.vol as usize)?.try_read_for(Duration::from_millis(50))?;
         if hit.id as usize >= g.len() {
             return None;
@@ -1094,6 +1145,7 @@ impl App {
             du: self.mode == Mode::DiskUsage,
             du_path: self.du_path.clone(),
             selected: self.selected,
+            sources: self.selection_sources(),
         }
     }
 
@@ -1105,9 +1157,14 @@ impl App {
         self.mode = if t.du { Mode::DiskUsage } else { Mode::Search };
         self.du_path = t.du_path.clone();
         self.selected = t.selected;
+        self.detached_sources = t.sources.clone();
         self.selected_row = None;
         self.multi.clear();
+        self.row_cache.clear();
+        self.renaming = None;
         self.seen_result = None;
+        self.searcher.cancel();
+        self.searcher.result.store(None);
         self.last_submitted = None;
     }
 
@@ -1307,7 +1364,8 @@ impl App {
     /// 選択中（複数選択があればそれ、なければフォーカス行）のフルパス一覧。
     fn selected_paths(&self) -> Vec<String> {
         let hits: Vec<Hit> = if self.multi.len() > 1 { self.multi.clone() } else { self.selected.into_iter().collect() };
-        let vols = self.engine.index.snapshot();
+        let Some(res) = &self.seen_result else { return Vec::new() };
+        let vols = &res.volumes;
         hits.iter()
             .filter_map(|h| {
                 let g = vols.get(h.vol as usize)?.read_recursive();
@@ -1377,7 +1435,7 @@ impl App {
 
     /// 結果全体を CSV / EFU / TXT に書き出す（ダイアログと書き込みは別スレッド）。
     fn export(&mut self, res: Arc<Response>) {
-        let vols = self.engine.index.snapshot();
+        let vols = res.volumes.clone();
         std::thread::spawn(move || {
             let Some(path) = rfd::FileDialog::new()
                 .add_filter(crate::i18n::tr("Everything ファイルリスト (*.efu)"), &["efu"])
@@ -1495,7 +1553,29 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
     }
+    fn release_view(&mut self) {
+        self.searcher.cancel();
+        self.searcher.result.store(None);
+        self.last_submitted = None;
+        if self.seen_result.is_some() {
+            self.detached_sources = self.selection_sources();
+            self.seen_result = None;
+        }
+        self.run_info_cache = None;
+        self.runcount_sorted = None;
+        self.selected_row = None;
+        self.multi.shrink_to_fit();
+        self.renaming = None;
+        self.row_cache = Default::default();
+        self.thumb_cache = Default::default();
+        self.thumbs.visible(Vec::new(), 0);
+        self.preview_tex = None;
+        self.preview_for = None;
+        self.previewer.clear();
+    }
+
     fn hide_window(&mut self, _ctx: &egui::Context) {
+        self.release_view();
         self.hidden = true;
         crate::winshow::hide();
     }
@@ -1783,7 +1863,7 @@ impl App {
 
     /// コンパクト表示（浮動パネル）: 名前と、その下にパス。右端にサイズと更新日時
     fn compact_list(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, res: &Arc<Response>, out: &mut RowActions) {
-        let vols = self.engine.index.snapshot();
+        let vols = &res.volumes;
         let guards: Vec<Option<parking_lot::RwLockReadGuard<'_, accio_index::VolumeIndex>>> = vols.iter().map(try_read_vol).collect();
         let mut row_cache = std::mem::take(&mut self.row_cache);
         if row_cache.len() > 50_000 {
@@ -2004,8 +2084,7 @@ impl eframe::App for App {
             log::info!("shutdown requested");
         }
         if self.allow_close || self.hidden {
-            self.searcher.cancel();
-            self.last_submitted = None;
+            self.release_view();
             return;
         }
 
@@ -2013,8 +2092,7 @@ impl eframe::App for App {
         if matches!(self.sort.key, SortKey::RunCount | SortKey::DateRun) {
             if let Some(r) = &result {
                 if !Arc::ptr_eq(r, self.runcount_sorted.as_ref().map(|(src, _)| src).unwrap_or(r)) || self.runcount_sorted.is_none() {
-                    let vols = self.engine.index.snapshot();
-                    let info = self.run_info_for(r, &vols);
+                    let info = self.run_info_for(r, &r.volumes);
                     let mut hits = r.hits.clone();
                     let asc = self.sort.ascending;
                     let by_date = self.sort.key == SortKey::DateRun;
@@ -2023,7 +2101,7 @@ impl eframe::App for App {
                         let k = if by_date { t.max(0) as u64 } else { c as u64 };
                         if asc { k } else { u64::MAX - k }
                     });
-                    let sorted = Arc::new(Response { hits, total: r.total, files: r.files, folders: r.folders, warnings: r.warnings.clone(), elapsed_ms: r.elapsed_ms, sorted: r.sorted });
+                    let sorted = Arc::new(Response { volumes: r.volumes.clone(), hits, total: r.total, files: r.files, folders: r.folders, warnings: r.warnings.clone(), elapsed_ms: r.elapsed_ms, sorted: r.sorted });
                     self.runcount_sorted = Some((r.clone(), sorted));
                 }
                 result = self.runcount_sorted.as_ref().map(|(_, s)| s.clone());
@@ -2285,7 +2363,7 @@ impl eframe::App for App {
                 let paths = self.selected_paths();
                 self.bulk = Some(BulkRename { paths, find: String::new(), replace: String::new(), regex: false, match_case: false, error: None });
             } else if let Some(hit) = self.selected {
-                if let Some(vol) = self.engine.index.snapshot().get(hit.vol as usize) {
+                if let Some(vol) = result.as_ref().and_then(|r| r.volumes.get(hit.vol as usize)) {
                     let name = vol.read_recursive().name(hit.id).to_string();
                     self.renaming = Some((hit, name));
                 }
@@ -2951,8 +3029,13 @@ impl eframe::App for App {
         let mut header_sort: Option<SortKey> = None;
         let mut toggle_col: Option<Col> = None;
         // サムネイルの完成分を取り込む
-        for (path, r) in self.thumbs.take() {
-            self.thumb_pending.remove(&path);
+        let thumb_size = if self.pinned { self.thumb_size } else { 0 };
+        if self.cached_thumb_size != thumb_size {
+            self.thumb_cache.clear();
+            self.cached_thumb_size = thumb_size;
+        }
+        for ((path, size), r) in self.thumbs.take() {
+            if size != thumb_size { continue; }
             let tex = r.map(|(size, rgba)| ctx.load_texture(format!("thumb:{path}"), egui::ColorImage::from_rgba_unmultiplied(size, &rgba), egui::TextureOptions::LINEAR));
             self.thumb_cache.insert(path, tex);
         }
@@ -2961,13 +3044,14 @@ impl eframe::App for App {
         }
         let mut thumb_clicked: Option<(usize, (bool, bool))> = None;
         let mut thumb_double: Option<usize> = None;
+        let mut requests = Vec::new();
         if self.pinned && self.thumb_size > 0 {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let Some(res) = result.clone() else {
                     ui.centered_and_justified(|ui| ui.label(crate::i18n::tr("索引を準備しています…")));
                     return;
                 };
-                let vols = self.engine.index.snapshot();
+                let vols = &res.volumes;
                 let guards: Vec<Option<parking_lot::RwLockReadGuard<'_, accio_index::VolumeIndex>>> = vols.iter().map(try_read_vol).collect();
                 let cell = self.thumb_size as f32 + 16.0;
                 let cell_h = cell + 36.0;
@@ -2976,7 +3060,6 @@ impl eframe::App for App {
                 let size = self.thumb_size;
                 let selected_row = self.selected_row;
                 let multi = self.multi.clone();
-                let mut requests: Vec<String> = Vec::new();
                 egui::ScrollArea::vertical().show_rows(ui, cell_h, rows, |ui, range| {
                     for r in range {
                         ui.horizontal(|ui| {
@@ -3017,11 +3100,7 @@ impl eframe::App for App {
                                             drawn = true;
                                         }
                                         Some(None) => {}
-                                        None => {
-                                            if !self.thumb_pending.contains(&full) {
-                                                requests.push(full.clone());
-                                            }
-                                        }
+                                        None => requests.push(full.clone()),
                                     }
                                 }
                                 if !drawn {
@@ -3042,19 +3121,16 @@ impl eframe::App for App {
                         });
                     }
                 });
-                for p in requests {
-                    self.thumb_pending.insert(p.clone());
-                    self.thumbs.request(p, size);
-                }
             });
         }
+        self.thumbs.visible(requests, thumb_size);
         if self.pinned && self.thumb_size == 0 {
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(res) = result.clone() else {
                 ui.centered_and_justified(|ui| ui.label(crate::i18n::tr("索引を準備しています…")));
                 return;
             };
-            let vols = self.engine.index.snapshot();
+            let vols = &res.volumes;
             let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
             let font = egui::TextStyle::Body.resolve(ui.style());
             let text_color = ui.visuals().text_color();
@@ -3093,7 +3169,7 @@ impl eframe::App for App {
                 match &self.run_info_cache {
                     Some((src, m)) if Arc::ptr_eq(src, &res) => m.clone(),
                     _ => {
-                        let m = Arc::new(self.run_info_for(&res, &vols));
+                        let m = Arc::new(self.run_info_for(&res, vols));
                         self.run_info_cache = Some((res.clone(), m.clone()));
                         m
                     }
@@ -3274,7 +3350,7 @@ impl eframe::App for App {
             if self.multi.len() > 1 {
                 let paths = self.selected_paths();
                 self.bulk = Some(BulkRename { paths, find: String::new(), replace: String::new(), regex: false, match_case: false, error: None });
-            } else if let Some(vol) = self.engine.index.snapshot().get(hit.vol as usize) {
+            } else if let Some(vol) = result.as_ref().and_then(|r| r.volumes.get(hit.vol as usize)) {
                 let name = vol.read_recursive().name(hit.id).to_string();
                 self.selected = Some(hit);
                 self.renaming = Some((hit, name));

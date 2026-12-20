@@ -28,7 +28,7 @@ impl VolumeBuilder {
     pub fn new(meta: VolumeMeta, mft_records: u64) -> Self {
         let mut v = VolumeIndex::new(meta);
         v.meta.mft_records = mft_records;
-        v.by_recno = vec![NONE; mft_records as usize];
+        v.by_recno = crate::column::Column::filled(mft_records as usize, NONE);
         v.by_recno[ROOT_RECNO as usize] = 0;
         v.resolved = false;
         Self { vol: Arc::new(RwLock::new(v)), ext: Mutex::new(HashMap::new()) }
